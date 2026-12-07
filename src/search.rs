@@ -128,15 +128,31 @@ fn message_matches(c: &Connection, rowids: &[i64], f: &Filters) -> Result<Vec<i6
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-pub async fn semantic_chunks(cfg: &Config, q: &str, f: &Filters, limit: usize) -> Result<Vec<(i64, f32)>> {
+/// Semantic hits from both collections: (window chunk ids, message chunk ids).
+/// The query is embedded with the configured model and checked against the
+/// index dimension, so a model mismatch errors instead of returning noise.
+pub async fn semantic_chunks(cfg: &Config, q: &str, f: &Filters, limit: usize) -> Result<(Vec<(i64, f32)>, Vec<(i64, f32)>)> {
     let ol = Ollama::from_config(cfg);
     let v = ol
         .embed(&[format!("{}{}", cfg.embedding.query_prefix, q)])
         .await
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-    let qd = Qdrant::new(&cfg.qdrant.url, &cfg.collection_name());
-    let hits = qd.search(v.into_iter().next().unwrap_or_default(), f, limit).await?;
-    Ok(hits.into_iter().map(|h| (h.id as i64, h.score)).collect())
+        .map_err(|e| anyhow::anyhow!("{e}"))?
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    let qw = Qdrant::from_config(cfg, "windows");
+    let qm = Qdrant::from_config(cfg, "messages");
+    let mut out = (vec![], vec![]);
+    for (q, slot) in [(&qw, 0), (&qm, 1)] {
+        let Some(dim) = q.dim().await? else { continue };
+        anyhow::ensure!(dim == v.len(), "index {} has dim {dim} but the query embedding has {}; re-embed with `embed --rebuild`", q.collection, v.len());
+        let hits: Vec<(i64, f32)> = q.search(v.clone(), f, limit).await?.into_iter().map(|h| (h.id as i64, h.score)).collect();
+        if slot == 0 { out.0 = hits } else { out.1 = hits }
+    }
+    if out.0.is_empty() && out.1.is_empty() && !qw.exists().await? && !qm.exists().await? {
+        anyhow::bail!("nothing embedded yet (run ./run.sh embed)");
+    }
+    Ok(out)
 }
 
 pub async fn search(cfg: &Config, db: &Db, req: &SearchRequest) -> Result<SearchResponse> {
@@ -150,27 +166,29 @@ pub async fn search(cfg: &Config, db: &Db, req: &SearchRequest) -> Result<Search
         vec![]
     };
     resp.keyword_count = kw.len();
-    let sem = if mode != "keyword" && !req.q.trim().is_empty() {
+    let (sem_w, sem_m) = if mode != "keyword" && !req.q.trim().is_empty() {
         match semantic_chunks(cfg, &req.q, &req.filters, limit * 2).await {
             Ok(s) => s,
             Err(e) => {
                 resp.warnings.push(format!("semantic search unavailable, showing keyword results only ({e})"));
-                vec![]
+                (vec![], vec![])
             }
         }
     } else {
-        vec![]
+        (vec![], vec![])
     };
-    resp.semantic_count = sem.len();
+    resp.semantic_count = sem_w.len() + sem_m.len();
     let c = db.conn()?;
     let qtoks = tokens(&req.q);
     let mut groups: Vec<Group> = vec![];
     let mut rowid_to_group: HashMap<i64, usize> = HashMap::new();
-    for (rank, (chunk_id, _score)) in sem.iter().enumerate() {
+    let chunk_rowids = |id: i64| -> Result<Option<Vec<i64>>> {
         let ids: Option<String> =
-            rusqlite::OptionalExtension::optional(c.query_row("SELECT message_rowids FROM chunks WHERE id=?1", [chunk_id], |r| r.get(0)))?;
-        let Some(ids) = ids else { continue };
-        let ids: Vec<i64> = serde_json::from_str(&ids).unwrap_or_default();
+            rusqlite::OptionalExtension::optional(c.query_row("SELECT message_rowids FROM chunks WHERE id=?1", [id], |r| r.get(0)))?;
+        Ok(ids.map(|s| serde_json::from_str(&s).unwrap_or_default()))
+    };
+    for (rank, (chunk_id, _score)) in sem_w.iter().enumerate() {
+        let Some(ids) = chunk_rowids(*chunk_id)? else { continue };
         let matching = message_matches(&c, &ids, &req.filters)?;
         if matching.is_empty() {
             continue;
@@ -198,22 +216,37 @@ pub async fn search(cfg: &Config, db: &Db, req: &SearchRequest) -> Result<Search
             keyword_anchor: false,
         });
     }
-    for (rank, (rowid, _)) in kw.iter().enumerate() {
-        let s = 1.0 / (RRF_K + rank as f64 + 1.0);
-        if let Some(&gi) = rowid_to_group.get(rowid) {
-            let g = &mut groups[gi];
-            g.score += s;
-            if !g.matched.contains(&"keyword".to_string()) {
-                g.matched.push("keyword".into());
+    // Per-message semantic hits, then keyword hits: each either boosts the
+    // window that already contains it or becomes its own group.
+    let mut msg_hits = vec![];
+    for (chunk_id, _) in &sem_m {
+        if let Some(ids) = chunk_rowids(*chunk_id)? {
+            if let Some(r) = ids.first() {
+                if !message_matches(&c, &[*r], &req.filters)?.is_empty() {
+                    msg_hits.push(*r);
+                }
             }
-            if !g.keyword_anchor {
-                g.anchor = *rowid;
-                g.keyword_anchor = true;
+        }
+    }
+    let kw_hits: Vec<i64> = kw.iter().map(|k| k.0).collect();
+    for (label, list) in [("semantic", msg_hits), ("keyword", kw_hits)] {
+        for (rank, rowid) in list.iter().enumerate() {
+            let s = 1.0 / (RRF_K + rank as f64 + 1.0);
+            if let Some(&gi) = rowid_to_group.get(rowid) {
+                let g = &mut groups[gi];
+                g.score += s;
+                if !g.matched.iter().any(|m| m == label) {
+                    g.matched.push(label.into());
+                }
+                if !g.keyword_anchor {
+                    g.anchor = *rowid;
+                    g.keyword_anchor = true;
+                }
+            } else {
+                let gi = groups.len();
+                rowid_to_group.insert(*rowid, gi);
+                groups.push(Group { score: s, matched: vec![label.into()], chunk_id: None, anchor: *rowid, context: vec![], keyword_anchor: true });
             }
-        } else {
-            let gi = groups.len();
-            rowid_to_group.insert(*rowid, gi);
-            groups.push(Group { score: s, matched: vec!["keyword".into()], chunk_id: None, anchor: *rowid, context: vec![], keyword_anchor: true });
         }
     }
     groups.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap());

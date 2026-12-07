@@ -13,6 +13,10 @@ pub struct Ollama {
     pub num_ctx: u32,
     pub keep_alive: String,
     pub temperature: f32,
+    pub think: bool,
+    pub dimensions: Option<usize>,
+    /// Set when ollama.url is not loopback and allow_remote is off.
+    blocked: Option<String>,
     client: reqwest::Client,
 }
 
@@ -25,6 +29,13 @@ impl Ollama {
             num_ctx: cfg.ollama.num_ctx,
             keep_alive: cfg.ollama.keep_alive.clone(),
             temperature: cfg.ollama.temperature,
+            think: cfg.ollama.think,
+            dimensions: cfg.ollama.embed_dimensions,
+            blocked: if crate::config::is_loopback_url(&cfg.ollama.url) || cfg.ollama.allow_remote {
+                None
+            } else {
+                Some(format!("ollama.url {} is not on this machine; set ollama.allow_remote = true if you accept chat text leaving it", cfg.ollama.url))
+            },
             client: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(cfg.ollama.timeout_secs))
                 .build()
@@ -32,11 +43,20 @@ impl Ollama {
         }
     }
 
+    fn guard(&self) -> Result<(), LlmError> {
+        match &self.blocked {
+            Some(m) => Err(LlmError::Request(m.clone())),
+            None => Ok(()),
+        }
+    }
+
     pub async fn chat(&self, msgs: &[ChatMsg], model: Option<&str>) -> Result<String, LlmError> {
+        self.guard()?;
         let body = json!({
             "model": model.unwrap_or(&self.chat_model),
             "messages": msgs,
             "stream": false,
+            "think": self.think,
             "keep_alive": self.keep_alive,
             "options": {"num_ctx": self.num_ctx, "temperature": self.temperature},
         });
@@ -57,7 +77,13 @@ impl Ollama {
 
     /// Batched embeddings via /api/embed.
     pub async fn embed(&self, inputs: &[String]) -> Result<Vec<Vec<f32>>, LlmError> {
-        let body = json!({"model": self.embed_model, "input": inputs, "keep_alive": self.keep_alive, "truncate": true});
+        self.guard()?;
+        // truncate:false -> Ollama errors instead of silently cutting text;
+        // callers cap text length (embedding.max_text_chars).
+        let mut body = json!({"model": self.embed_model, "input": inputs, "keep_alive": self.keep_alive, "truncate": false});
+        if let Some(d) = self.dimensions {
+            body["dimensions"] = json!(d);
+        }
         let r = self
             .client
             .post(format!("{}/api/embed", self.url))

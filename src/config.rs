@@ -39,6 +39,9 @@ pub struct QdrantCfg {
     /// The model name is appended, so switching embedding models never mixes
     /// vectors of different spaces in one collection.
     pub collection_prefix: String,
+    /// API key for Qdrant (`QDRANT__SERVICE__API_KEY`). Env QDRANT_API_KEY wins.
+    pub api_key: Option<Secret>,
+    pub allow_remote: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -49,7 +52,15 @@ pub struct OllamaCfg {
     pub chat_model: String,
     /// PROVISIONAL default; Beatrice's picks go here.
     pub embed_model: String,
+    /// Matryoshka truncation (EmbeddingGemma 2 supports 768/512/256/128).
+    /// None = the model's native size.
+    pub embed_dimensions: Option<usize>,
     pub num_ctx: u32,
+    /// Send `"think": false` so thinking-capable models answer directly.
+    pub think: bool,
+    /// Ollama must be on loopback unless this is set: a remote Ollama means
+    /// chat text leaves the machine.
+    pub allow_remote: bool,
     pub keep_alive: String,
     pub temperature: f32,
     pub timeout_secs: u64,
@@ -60,10 +71,16 @@ pub struct OllamaCfg {
 pub struct EmbeddingCfg {
     pub batch_size: usize,
     /// Window chunking: consecutive messages in one channel are grouped until
-    /// one of these limits is hit.
+    /// one of these limits is hit. Windows overlap by `window_overlap`.
     pub window_max_chars: usize,
     pub window_max_messages: usize,
     pub window_gap_secs: i64,
+    pub window_overlap: usize,
+    /// Characters of a reply's parent prepended when it is outside the window.
+    pub reply_parent_chars: usize,
+    /// Hard cap on one embedded text (we send truncate:false, so stay under
+    /// the model's context).
+    pub max_text_chars: usize,
     /// Prefixes some embedding models expect (nomic-embed-text does).
     pub doc_prefix: String,
     pub query_prefix: String,
@@ -136,16 +153,20 @@ impl Default for ServerCfg {
 }
 impl Default for QdrantCfg {
     fn default() -> Self {
-        Self { url: "http://127.0.0.1:6333".into(), collection_prefix: "da_chunks".into() }
+        Self { url: "http://127.0.0.1:6333".into(), collection_prefix: "da".into(), api_key: None, allow_remote: false }
     }
 }
 impl Default for OllamaCfg {
     fn default() -> Self {
         Self {
             url: "http://127.0.0.1:11434".into(),
-            chat_model: "qwen2.5:7b-instruct-q4_K_M".into(),
-            embed_model: "nomic-embed-text".into(),
-            num_ctx: 8192,
+            // Beatrice's picks (Dec 2026). Alternates: qwen3.5:9b / qwen3-embedding:0.6b.
+            chat_model: "qwen3.5:4b".into(),
+            embed_model: "embeddinggemma-2:270m".into(),
+            embed_dimensions: None,
+            num_ctx: 16384,
+            think: false,
+            allow_remote: false,
             keep_alive: "10m".into(),
             temperature: 0.2,
             timeout_secs: 600,
@@ -155,12 +176,16 @@ impl Default for OllamaCfg {
 impl Default for EmbeddingCfg {
     fn default() -> Self {
         Self {
-            batch_size: 64,
-            window_max_chars: 1200,
-            window_max_messages: 12,
-            window_gap_secs: 300,
-            doc_prefix: "search_document: ".into(),
-            query_prefix: "search_query: ".into(),
+            batch_size: 128,
+            window_max_chars: 1600, // ~400 tokens
+            window_max_messages: 10,
+            window_gap_secs: 1800,
+            window_overlap: 2,
+            reply_parent_chars: 200,
+            max_text_chars: 6000,
+            // EmbeddingGemma 2 task prefixes.
+            doc_prefix: "title: none | text: ".into(),
+            query_prefix: "task: search result | query: ".into(),
             batch_delay_ms: 0,
         }
     }
@@ -206,6 +231,21 @@ impl Default for MediaCfg {
     }
 }
 
+/// config.local.toml may hold keys: refuse to read it if others can.
+#[cfg(unix)]
+fn check_private(p: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(p)?.permissions().mode();
+    if mode & 0o077 != 0 {
+        anyhow::bail!("{} is readable by other users (mode {:o}); run: chmod 600 {}", p.display(), mode & 0o777, p.display());
+    }
+    Ok(())
+}
+#[cfg(not(unix))]
+fn check_private(_p: &Path) -> Result<()> {
+    Ok(())
+}
+
 fn merge(base: &mut toml::Value, over: toml::Value) {
     match (base, over) {
         (toml::Value::Table(b), toml::Value::Table(o)) => {
@@ -240,11 +280,18 @@ impl Config {
         }
         let local = main.with_file_name("config.local.toml");
         if local.exists() {
+            check_private(&local)?;
             let text = std::fs::read_to_string(&local).with_context(|| format!("reading {}", local.display()))?;
             // Never include the file text in the error: it may contain keys.
             let v: toml::Value = toml::from_str(&text)
                 .map_err(|_| anyhow::anyhow!("could not parse {} (contents not shown, it may hold keys)", local.display()))?;
             merge(&mut value, v);
+        }
+        if value.get("qdrant").and_then(|c| c.get("api_key")).is_some() && main.exists() {
+            let t = std::fs::read_to_string(&main).unwrap_or_default();
+            if t.contains("api_key") {
+                anyhow::bail!("{}: qdrant.api_key may only be set in config.local.toml or QDRANT_API_KEY", main.display());
+            }
         }
         let cfg: Config = value.try_into().context("invalid configuration")?;
         Ok(cfg)
@@ -265,14 +312,35 @@ impl Config {
     pub fn summarizer_model(&self) -> String {
         self.summarizer.model.clone().unwrap_or_else(|| self.ollama.chat_model.clone())
     }
-    pub fn collection_name(&self) -> String {
+    /// Collection for `kind` ("messages" or "windows"). The model name and
+    /// dimension are part of the name, so a query is always embedded with the
+    /// same model as the index it searches.
+    pub fn collection(&self, kind: &str) -> String {
         let m: String = self
             .ollama
             .embed_model
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
             .collect();
-        format!("{}_{}", self.qdrant.collection_prefix, m)
+        let d = self.ollama.embed_dimensions.map(|d| format!("_d{d}")).unwrap_or_default();
+        format!("{}_{}{}_{}", self.qdrant.collection_prefix, m, d, kind)
+    }
+    pub fn collection_name(&self) -> String {
+        self.collection("windows")
+    }
+    pub fn embed_model_tag(&self) -> String {
+        match self.ollama.embed_dimensions {
+            Some(d) => format!("{}@{d}", self.ollama.embed_model),
+            None => self.ollama.embed_model.clone(),
+        }
+    }
+    pub fn qdrant_key(&self) -> Option<Secret> {
+        if let Ok(v) = std::env::var("QDRANT_API_KEY") {
+            if !v.trim().is_empty() {
+                return Some(Secret::new(v.trim().to_string()));
+            }
+        }
+        self.qdrant.api_key.clone()
     }
 
     /// Resolve a provider key: env var first, then config.local.toml.
@@ -292,4 +360,16 @@ impl Config {
     pub fn all_keys(&self) -> Vec<Secret> {
         self.cloud.providers.keys().filter_map(|n| self.provider_key(n)).collect()
     }
+}
+
+/// True when `url`'s host is 127.0.0.0/8, ::1 or localhost.
+pub fn is_loopback_url(url: &str) -> bool {
+    let rest = url.split("://").nth(1).unwrap_or(url);
+    let hostport = rest.split('/').next().unwrap_or("");
+    let host = if let Some(h) = hostport.strip_prefix('[') {
+        h.split(']').next().unwrap_or("")
+    } else {
+        hostport.rsplit_once(':').map(|(h, _)| h).unwrap_or(hostport)
+    };
+    host == "localhost" || host == "::1" || host.parse::<std::net::Ipv4Addr>().map(|ip| ip.is_loopback()).unwrap_or(false)
 }

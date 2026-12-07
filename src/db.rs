@@ -60,12 +60,13 @@ CREATE TABLE IF NOT EXISTS import_files(
   started_at INTEGER, finished_at INTEGER, error TEXT);
 
 CREATE TABLE IF NOT EXISTS chunks(
-  id INTEGER PRIMARY KEY, channel_id TEXT NOT NULL, guild_id TEXT NOT NULL,
+  id INTEGER PRIMARY KEY, kind TEXT NOT NULL, channel_id TEXT NOT NULL, guild_id TEXT NOT NULL,
   first_rowid INTEGER NOT NULL, last_rowid INTEGER NOT NULL,
   first_ts INTEGER NOT NULL, last_ts INTEGER NOT NULL,
-  message_rowids TEXT NOT NULL, author_ids TEXT NOT NULL,
-  has_attachment INTEGER NOT NULL, text TEXT NOT NULL,
-  embed_model TEXT);
+  message_rowids TEXT NOT NULL, message_ids TEXT NOT NULL, author_ids TEXT NOT NULL,
+  is_bot INTEGER NOT NULL DEFAULT 0, reply_to TEXT,
+  has_attachment INTEGER NOT NULL, has_embeds INTEGER NOT NULL DEFAULT 0, text TEXT NOT NULL,
+  chunker_version INTEGER NOT NULL, embed_model TEXT);
 CREATE INDEX IF NOT EXISTS idx_chunks_channel ON chunks(channel_id, first_ts);
 CREATE INDEX IF NOT EXISTS idx_chunks_pending ON chunks(embed_model);
 CREATE TABLE IF NOT EXISTS chunk_state(
@@ -105,6 +106,10 @@ impl Db {
         }
         let db = Db { path: path.to_path_buf() };
         let c = db.conn()?;
+        if let Some(dir) = path.parent() {
+            make_private_dir(dir)?;
+        }
+        make_private_file(path)?;
         c.execute_batch(SCHEMA)?;
         c.execute(
             "INSERT INTO meta(key,value) VALUES('schema_version',?1) ON CONFLICT(key) DO NOTHING",
@@ -195,4 +200,26 @@ impl Filters {
         }
         (w.join(" AND "), p)
     }
+}
+
+/// chmod 700 (data folders hold plaintext chat).
+pub fn make_private_dir(dir: &Path) -> Result<()> {
+    if dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+pub fn make_private_file(p: &Path) -> Result<()> {
+    #[cfg(unix)]
+    if p.exists() {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
 }

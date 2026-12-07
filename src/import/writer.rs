@@ -8,6 +8,9 @@ use std::path::PathBuf;
 
 use crate::model::{parse_ts, Channel, Guild, Message};
 
+pub const MAX_CONTENT_BYTES: usize = 64 * 1024;
+pub const MAX_ARRAY: usize = 200;
+
 pub struct Writer<'a> {
     conn: &'a mut Connection,
     file_key: String,
@@ -102,7 +105,21 @@ impl<'a> Writer<'a> {
         Ok(st.exists(params![channel, minute, minute + 60_000, author_name, content])?)
     }
 
-    pub fn push(&mut self, m: Message) -> Result<()> {
+    pub fn push(&mut self, mut m: Message) -> Result<()> {
+        // Size limits on untrusted input (Discord's own max is 4000 chars).
+        if m.content.len() > MAX_CONTENT_BYTES {
+            let mut cut = MAX_CONTENT_BYTES;
+            while !m.content.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            m.content.truncate(cut);
+        }
+        m.attachments.truncate(MAX_ARRAY);
+        m.embeds.truncate(MAX_ARRAY);
+        m.stickers.truncate(MAX_ARRAY);
+        m.reactions.truncate(MAX_ARRAY);
+        m.mentions.truncate(MAX_ARRAY);
+        m.inline_emojis.truncate(MAX_ARRAY);
         let idx = self.index;
         self.index += 1;
         if idx < self.resume_from {
@@ -217,8 +234,10 @@ impl<'a> Writer<'a> {
     fn resolve_attachment(&self, mut a: Value) -> Value {
         if let Some(url) = a.get("url").and_then(|u| u.as_str()).map(str::to_string) {
             let lower = url.to_ascii_lowercase();
-            if !(lower.starts_with("http://") || lower.starts_with("https://")) && !url.is_empty() {
-                let decoded = url.replace("%20", " ");
+            let decoded = url.replace("%20", " ");
+            let rel = std::path::Path::new(&decoded);
+            let safe = rel.is_relative() && !rel.components().any(|c| matches!(c, std::path::Component::ParentDir));
+            if !(lower.starts_with("http://") || lower.starts_with("https://")) && !url.is_empty() && safe {
                 let p = self.base_dir.join(decoded);
                 if let Some(obj) = a.as_object_mut() {
                     obj.insert("localPath".into(), Value::String(p.to_string_lossy().into()));

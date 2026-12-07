@@ -1,0 +1,310 @@
+{
+  "guild": {
+    "id": "50",
+    "name": "Tiny Guild",
+    "iconUrl": null
+  },
+  "channel": {
+    "id": "500",
+    "type": "GuildTextChat",
+    "categoryId": "5",
+    "category": "Text",
+    "name": "food",
+    "topic": "eat"
+  },
+  "dateRange": {
+    "after": null,
+    "before": null
+  },
+  "exportedAt": "2024-04-02T00:00:00+00:00",
+  "messages": [
+    {
+      "id": "101",
+      "type": "Default",
+      "timestamp": "2024-03-04T10:00:00.000+00:00",
+      "timestampEdited": null,
+      "callEndedTimestamp": null,
+      "isPinned": false,
+      "content": "Anyone want to grab ramen tonight? 🍜",
+      "author": {
+        "id": "1",
+        "name": "alice",
+        "discriminator": "0000",
+        "nickname": "Alice",
+        "color": "#ff0000",
+        "isBot": false,
+        "roles": [],
+        "avatarUrl": "https://cdn.discordapp.com/embed/avatars/1.png"
+      },
+      "attachments": [],
+      "embeds": [],
+      "stickers": [],
+      "reactions": [],
+      "mentions": [],
+      "inlineEmojis": []
+    },
+    {
+      "id": "102",
+      "type": "Reply",
+      "timestamp": "2024-03-04T10:00:30.000+00:00",
+      "timestampEdited": null,
+      "callEndedTimestamp": null,
+      "isPinned": false,
+      "content": "yes! ramen sounds great",
+      "author": {
+        "id": "2",
+        "name": "bob",
+        "discriminator": "0000",
+        "nickname": null,
+        "color": null,
+        "isBot": false,
+        "roles": [],
+        "avatarUrl": null
+      },
+      "attachments": [],
+      "embeds": [],
+      "stickers": [],
+      "reactions": [
+        {
+          "emoji": {
+            "id": "",
+            "name": "👍",
+            "code": "thumbsup",
+            "isAnimated": false,
+            "imageUrl": ""
+          },
+          "count": 2
+        }
+      ],
+      "mentions": [],
+      "inlineEmojis": [],
+      "reference": {
+        "messageId": "101",
+        "channelId": "500",
+        "guildId": "50"
+      }
+    },
+    {
+      "id": "103",
+      "type": "Default",
+      "timestamp": "2024-03-04T10:05:30.000+00:00",
+      "timestampEdited": null,
+      "callEndedTimestamp": null,
+      "isPinned": false,
+      "content": "cool, 7pm at the usual place <:pog:777>",
+      "author": {
+        "id": "1",
+        "name": "alice",
+        "discriminator": "0000",
+        "nickname": "Alice",
+        "color": "#ff0000",
+        "isBot": false,
+        "roles": [],
+        "avatarUrl": "https://cdn.discordapp.com/embed/avatars/1.png"
+      },
+      "attachments": [],
+      "embeds": [],
+      "stickers": [],
+      "reactions": [],
+      "mentions": [],
+      "inlineEmojis": []
+    },
+    {
+      "id": "104",
+      "type": "Default",
+      "timestamp": "2024-03-04T12:00:00.000+00:00",
+      "timestampEdited": null,
+      "callEndedTimestamp": null,
+      "isPinned": false,
+      "content": "here's the menu",
+      "author": {
+        "id": "2",
+        "name": "bob",
+        "discriminator": "0000",
+        "nickname": null,
+        "color": null,
+        "isBot": false,
+        "roles": [],
+        "avatarUrl": null
+      },
+      "attachments": [
+        {
+          "id": "9",
+          "url": "menu_files/menu.png",
+          "fileName": "menu.png",
+          "fileSizeBytes": 10
+        }
+      ],
+      "embeds": [],
+      "stickers": [],
+      "reactions": [],
+      "mentions": [],
+      "inlineEmojis": []
+    },
+    {
+      "id": "105",
+      "type": "Default",
+      "timestamp": "2024-03-05T09:00:00.000+00:00",
+      "timestampEdited": null,
+      "callEndedTimestamp": null,
+      "isPinned": false,
+      "content": "the build is failing on CI again 😂",
+      "author": {
+        "id": "1",
+        "name": "alice",
+        "discriminator": "0000",
+        "nickname": "Alice",
+        "color": "#ff0000",
+        "isBot": false,
+        "roles": [],
+        "avatarUrl": "https://cdn.discordapp.com/embed/avatars/1.png"
+      },
+      "attachments": [],
+      "embeds": [],
+      "stickers": [],
+      "reactions": [],
+      "mentions": [],
+      "inlineEmojis": []
+    },
+    {
+      "id": "106",
+      "type": "Reply",
+      "timestamp": "2024-03-05T09:10:00.000+00:00",
+      "timestampEdited": null,
+      "callEndedTimestamp": null,
+      "isPinned": false,
+      "content": "I pushed a fix for the parser",
+      "author": {
+        "id": "2",
+        "name": "bob",
+        "discriminator": "0000",
+        "nickname": null,
+        "color": null,
+        "isBot": false,
+        "roles": [],
+        "avatarUrl": null
+      },
+      "attachments": [],
+      "embeds": [],
+      "stickers": [],
+      "reactions": [],
+      "mentions": [],
+      "inlineEmojis": [],
+      "reference": {
+        "messageId": "105"
+      }
+    },
+    {
+      "id": "107",
+      "type": "Default",
+      "timestamp": "2024-03-05T09:10:20.000+00:00",
+      "timestampEdited": null,
+      "callEndedTimestamp": null,
+      "isPinned": false,
+      "content": "tests are green now, thanks bob",
+      "author": {
+        "id": "1",
+        "name": "alice",
+        "discriminator": "0000",
+        "nickname": "Alice",
+        "color": "#ff0000",
+        "isBot": false,
+        "roles": [],
+        "avatarUrl": "https://cdn.discordapp.com/embed/avatars/1.png"
+      },
+      "attachments": [],
+      "embeds": [],
+      "stickers": [],
+      "reactions": [],
+      "mentions": [],
+      "inlineEmojis": []
+    },
+    {
+      "id": "108",
+      "type": "Default",
+      "timestamp": "2024-03-11T20:00:00.000+00:00",
+      "timestampEdited": null,
+      "callEndedTimestamp": null,
+      "isPinned": true,
+      "content": "weekend hiking trip was muddy",
+      "author": {
+        "id": "2",
+        "name": "bob",
+        "discriminator": "0000",
+        "nickname": null,
+        "color": null,
+        "isBot": false,
+        "roles": [],
+        "avatarUrl": null
+      },
+      "attachments": [],
+      "embeds": [],
+      "stickers": [],
+      "reactions": [],
+      "mentions": [],
+      "inlineEmojis": []
+    },
+    {
+      "id": "109",
+      "type": "Default",
+      "timestamp": "2024-03-11T20:20:00.000+00:00",
+      "timestampEdited": null,
+      "callEndedTimestamp": null,
+      "isPinned": false,
+      "content": "photos please!",
+      "author": {
+        "id": "1",
+        "name": "alice",
+        "discriminator": "0000",
+        "nickname": "Alice",
+        "color": "#ff0000",
+        "isBot": false,
+        "roles": [],
+        "avatarUrl": "https://cdn.discordapp.com/embed/avatars/1.png"
+      },
+      "attachments": [],
+      "embeds": [],
+      "stickers": [],
+      "reactions": [
+        {
+          "emoji": {
+            "id": "777",
+            "name": "pog",
+            "code": "pog",
+            "isAnimated": false,
+            "imageUrl": ""
+          },
+          "count": 1
+        }
+      ],
+      "mentions": [],
+      "inlineEmojis": []
+    },
+    {
+      "id": "110",
+      "type": "Default",
+      "timestamp": "2024-04-01T08:00:00.000+00:00",
+      "timestampEdited": null,
+      "callEndedTimestamp": null,
+      "isPinned": false,
+      "content": "new month, new ramen place NEAR(\"downtown\") OR *",
+      "author": {
+        "id": "1",
+        "name": "alice",
+        "discriminator": "0000",
+        "nickname": "Alice",
+        "color": "#ff0000",
+        "isBot": false,
+        "roles": [],
+        "avatarUrl": "https://cdn.discordapp.com/embed/avatars/1.png"
+      },
+      "attachments": [],
+      "embeds": [],
+      "stickers": [],
+      "reactions": [],
+      "mentions": [],
+      "inlineEmojis": []
+    }
+  ],
+  "messageCount": 10
+}

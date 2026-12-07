@@ -1,3 +1,4 @@
+pub mod admin;
 pub mod chunks;
 pub mod config;
 pub mod db;

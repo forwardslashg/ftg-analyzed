@@ -42,6 +42,13 @@ enum Cmd {
     Serve,
     /// Print counts and job progress.
     Status,
+    /// Delete one chat everywhere (SQLite, FTS, Qdrant, summaries).
+    DeleteChat { channel_id: String },
+    /// Time embeddings on a sample to estimate the full run.
+    BenchEmbed {
+        #[arg(long, default_value_t = 5000)]
+        sample: usize,
+    },
     /// Write synthetic DiscordChatExporter files (never needs real data).
     GenFixture {
         #[arg(long, default_value = "fixtures-out")]
@@ -138,13 +145,42 @@ async fn main() -> Result<()> {
             println!("summarized {n} periods; {:?}", discord_analyzer::summarizer::counts(&c)?);
         }
         Cmd::Serve => server::serve(cfg).await?,
+        Cmd::DeleteChat { channel_id } => {
+            let db = Db::open(&cfg.db_path())?;
+            let r = discord_analyzer::admin::delete_chat(&cfg, &db, &channel_id).await?;
+            println!("{}", serde_json::to_string_pretty(&r)?);
+        }
+        Cmd::BenchEmbed { sample } => {
+            let db = Db::open(&cfg.db_path())?;
+            let texts: Vec<String> = {
+                let c = db.conn()?;
+                let mut st = c.prepare("SELECT COALESCE(a.nickname,a.name,'') || ': ' || m.content FROM messages m LEFT JOIN authors a ON a.id=m.author_id WHERE m.content<>'' ORDER BY random() LIMIT ?1")?;
+                st.query_map([sample as i64], |r| r.get(0))?.collect::<Result<_, _>>()?
+            };
+            anyhow::ensure!(!texts.is_empty(), "import something first");
+            let total_msgs: i64 = db.conn()?.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
+            let ol = discord_analyzer::llm::ollama::Ollama::from_config(&cfg);
+            let chars: usize = texts.iter().map(|t| t.len() + cfg.embedding.doc_prefix.len()).sum();
+            let t0 = std::time::Instant::now();
+            for b in texts.chunks(cfg.embedding.batch_size.max(1)) {
+                let inp: Vec<String> = b.iter().map(|t| format!("{}{}", cfg.embedding.doc_prefix, t)).collect();
+                ol.embed(&inp).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+            }
+            let secs = t0.elapsed().as_secs_f64();
+            let per_s = texts.len() as f64 / secs;
+            let tok_s = chars as f64 / 4.0 / secs;
+            // Windows: ~1 per 8 messages, ~8x longer.
+            let est = (total_msgs as f64 / per_s) * (1.0 + 1.0);
+            println!("{} texts in {secs:.1}s = {per_s:.0} texts/s, ~{tok_s:.0} tokens/s (chars/4)", texts.len());
+            println!("estimate for {total_msgs} messages + windows: ~{:.1} h (model {})", est / 3600.0, cfg.embed_model_tag());
+        }
         Cmd::Status => {
             let db = Db::open(&cfg.db_path())?;
             let c = db.conn()?;
             let m: i64 = c.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
             let ch: i64 = c.query_row("SELECT COUNT(*) FROM channels", [], |r| r.get(0))?;
-            let (t, d) = embed::counts(&db, &cfg.ollama.embed_model)?;
-            println!("messages: {m}\nchannels: {ch}\nchunks embedded: {d}/{t} ({})", cfg.ollama.embed_model);
+            let (t, d) = embed::counts(&db, &cfg.embed_model_tag())?;
+            println!("messages: {m}\nchannels: {ch}\nchunks embedded: {d}/{t} ({})", cfg.embed_model_tag());
             println!("summary jobs: {:?}", discord_analyzer::summarizer::counts(&c)?);
             println!("summarizer paused: {}", discord_analyzer::summarizer::is_paused(&c)?);
             println!("cloud enabled: {}", cfg.cloud.enabled);

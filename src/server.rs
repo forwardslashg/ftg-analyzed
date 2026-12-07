@@ -1,8 +1,9 @@
 //! HTTP API + static frontend. Binds to 127.0.0.1 by default.
 
 use axum::{
-    extract::{Path, Query, State},
-    http::{header, StatusCode},
+    extract::{DefaultBodyLimit, Path, Query, Request, State},
+    http::{header, HeaderValue, Method, StatusCode},
+    middleware::Next,
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -81,6 +82,7 @@ pub fn router(st: AppState) -> Router {
         .route("/health", get(health))
         .route("/guilds", get(guilds))
         .route("/channels/{id}/messages", get(messages))
+        .route("/channels/{id}", axum::routing::delete(delete_channel))
         .route("/messages/{rowid}", get(message_ctx))
         .route("/authors", get(authors))
         .route("/search", get(search_h))
@@ -100,15 +102,59 @@ pub fn router(st: AppState) -> Router {
         .route("/imports", get(imports))
         .route("/media/{rowid}/{idx}", get(media));
     let index = dist.join("index.html");
+    let load_remote = st.cfg.media.load_remote;
     Router::new()
         .nest("/api", api)
         .fallback_service(ServeDir::new(&dist).not_found_service(ServeFile::new(index)))
+        .layer(DefaultBodyLimit::max(1 << 20))
+        .layer(axum::middleware::from_fn(move |req: Request, next: Next| security(req, next, load_remote)))
         .with_state(st)
+}
+
+/// Header the frontend sends on every write. A cross-site page can't add a
+/// custom header without a CORS preflight, which we never approve.
+pub const CLIENT_HEADER: &str = "x-da-client";
+
+fn host_ok(h: &str) -> bool {
+    let host = if let Some(rest) = h.strip_prefix('[') { rest.split(']').next().unwrap_or("") } else { h.rsplit_once(':').map(|(a, _)| a).unwrap_or(h) };
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+/// DNS-rebinding, CSRF and content-security guard for every request.
+pub async fn security(req: Request, next: Next, load_remote: bool) -> Response {
+    let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
+    if !host_ok(host) {
+        return (StatusCode::MISDIRECTED_REQUEST, "host not allowed").into_response();
+    }
+    let safe = matches!(*req.method(), Method::GET | Method::HEAD);
+    if let Some(origin) = req.headers().get(header::ORIGIN).and_then(|o| o.to_str().ok()) {
+        let o = origin.trim_start_matches("http://");
+        if !(origin.starts_with("http://") && host_ok(o) && o == host) {
+            return (StatusCode::FORBIDDEN, "cross-origin request refused").into_response();
+        }
+    }
+    if !safe && req.headers().get(CLIENT_HEADER).is_none() {
+        return (StatusCode::FORBIDDEN, "missing x-da-client header").into_response();
+    }
+    let mut resp = next.run(req).await;
+    let h = resp.headers_mut();
+    let img = if load_remote { "img-src 'self' data: https://cdn.discordapp.com https://media.discordapp.net" } else { "img-src 'self' data:" };
+    let csp = format!("default-src 'self'; {img}; connect-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; media-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_str(&csp).unwrap());
+    h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    h.remove(header::ACCESS_CONTROL_ALLOW_ORIGIN);
+    resp
+}
+
+async fn delete_channel(State(s): State<AppState>, Path(id): Path<String>) -> R<Value> {
+    Ok(Json(json!(crate::admin::delete_chat(&s.cfg, &s.db, &id).await?)))
 }
 
 async fn health(State(s): State<AppState>) -> R<Value> {
     let ol = Ollama::from_config(&s.cfg);
-    let q = Qdrant::new(&s.cfg.qdrant.url, &s.cfg.collection_name());
+    let q = Qdrant::from_config(&s.cfg, "windows");
     let (models, qok) = tokio::join!(ol.health(), q.healthy());
     let db = s.db.clone();
     let counts = blocking(move || {
@@ -123,7 +169,7 @@ async fn health(State(s): State<AppState>) -> R<Value> {
         "ollama": {"ok": models.is_ok(), "url": s.cfg.ollama.url, "models": models.unwrap_or_default(),
                    "chat_model": s.cfg.ollama.chat_model, "embed_model": s.cfg.ollama.embed_model,
                    "summarizer_model": s.cfg.summarizer_model()},
-        "qdrant": {"ok": qok, "url": s.cfg.qdrant.url, "collection": s.cfg.collection_name()},
+        "qdrant": {"ok": qok, "url": s.cfg.qdrant.url, "collections": [s.cfg.collection("messages"), s.cfg.collection("windows")]},
         "media": {"load_remote": s.cfg.media.load_remote},
         "tz_offset_secs": s.cfg.tz_offset_secs(),
     })))
@@ -343,9 +389,9 @@ async fn sum_plan(State(s): State<AppState>) -> R<Value> {
 async fn embed_status(State(s): State<AppState>) -> R<Value> {
     let st = s.embed.status.lock().unwrap().clone();
     let db = s.db.clone();
-    let model = s.cfg.ollama.embed_model.clone();
+    let model = s.cfg.embed_model_tag();
     let (t, d) = blocking(move || crate::embed::counts(&db, &model)).await?;
-    Ok(Json(json!({"running": s.embed.active.load(Ordering::SeqCst), "total_chunks": t, "embedded_chunks": d, "last_error": st.last_error, "model": s.cfg.ollama.embed_model, "collection": s.cfg.collection_name()})))
+    Ok(Json(json!({"running": s.embed.active.load(Ordering::SeqCst), "total_chunks": t, "embedded_chunks": d, "last_error": st.last_error, "model": s.cfg.embed_model_tag(), "collections": [s.cfg.collection("messages"), s.cfg.collection("windows")]})))
 }
 
 #[derive(Deserialize, Default)]
@@ -465,6 +511,10 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()> {
         }
     }
     let app = router(st);
+    let bind_host = cfg.server.bind.rsplit_once(':').map(|(h, _)| h.trim_matches(|c| c == '[' || c == ']')).unwrap_or("");
+    if !matches!(bind_host, "127.0.0.1" | "localhost" | "::1") {
+        anyhow::bail!("server.bind must be a loopback address (got {}); this app has no login", cfg.server.bind);
+    }
     let l = tokio::net::TcpListener::bind(&cfg.server.bind).await?;
     tracing::info!("listening on http://{}", l.local_addr()?);
     axum::serve(l, app).await?;

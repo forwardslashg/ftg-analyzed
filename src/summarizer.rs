@@ -344,6 +344,7 @@ impl Summarizer {
             body.trim()
         );
         let path = self.summary_path(&guild, &chname, &job.channel_id, &job.level, &job.period);
+        crate::db::make_private_dir(&self.cfg.summaries_dir())?;
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d)?;
         }

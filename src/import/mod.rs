@@ -35,10 +35,12 @@ pub struct ImportOptions {
     pub force: bool,
     /// Testing hook: stop after this many messages as if the process died.
     pub crash_after: Option<u64>,
+    /// Refuse files bigger than this.
+    pub max_file_bytes: u64,
 }
 impl Default for ImportOptions {
     fn default() -> Self {
-        Self { batch_size: 2000, force: false, crash_after: None }
+        Self { batch_size: 2000, force: false, crash_after: None, max_file_bytes: 8 << 30 }
     }
 }
 
@@ -63,11 +65,14 @@ pub fn fingerprint(path: &Path) -> Result<String> {
     Ok(format!("{}:{}:{}", meta.len(), mtime, hex::encode(&h.finalize()[..12])))
 }
 
-/// Expand directories into the .json/.csv files inside them (non-recursive
-/// into `*_Files` media folders).
+/// Expand directories into the .json/.csv files inside them (not recursing
+/// into `*_Files` media folders). Every path is canonicalized and must stay
+/// under the folder it was found in (or the file given), so a symlink cannot
+/// pull in something outside the export folder.
 pub fn collect_inputs(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let mut out = vec![];
     for p in paths {
+        let p = &std::fs::canonicalize(p).with_context(|| format!("opening {}", p.display()))?;
         if p.is_dir() {
             let mut entries: Vec<_> = std::fs::read_dir(p)
                 .with_context(|| format!("listing {}", p.display()))?
@@ -79,7 +84,13 @@ pub fn collect_inputs(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
                     continue;
                 }
                 match e.extension().and_then(|x| x.to_str()).map(|s| s.to_ascii_lowercase()) {
-                    Some(x) if x == "json" || x == "csv" => out.push(e),
+                    Some(x) if x == "json" || x == "csv" => {
+                        let real = std::fs::canonicalize(&e)?;
+                        if !real.starts_with(p) {
+                            anyhow::bail!("{} points outside {} (symlink?); refusing", e.display(), p.display());
+                        }
+                        out.push(real)
+                    }
                     _ => {}
                 }
             }
@@ -114,6 +125,10 @@ pub fn import_paths(db: &Db, paths: &[PathBuf], opts: &ImportOptions, mut progre
 pub fn import_file(db: &Db, path: &Path, opts: &ImportOptions, progress: &mut dyn FnMut(&str, u64)) -> Result<FileReport> {
     let abs = std::fs::canonicalize(path).with_context(|| format!("opening {}", path.display()))?;
     let key = abs.to_string_lossy().to_string();
+    let size = std::fs::metadata(&abs)?.len();
+    if size > opts.max_file_bytes {
+        anyhow::bail!("{} is {} MB, over the {} MB limit", abs.display(), size >> 20, opts.max_file_bytes >> 20);
+    }
     let fp = fingerprint(&abs)?;
     let mut conn = db.conn()?;
     let prev: Option<(String, String, i64)> = conn

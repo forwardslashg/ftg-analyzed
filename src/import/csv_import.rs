@@ -77,10 +77,15 @@ pub fn import_csv(path: &Path, w: &mut Writer, progress: &mut dyn FnMut(&str, u6
         n += 1;
         let get = |i: Option<usize>| i.and_then(|i| rec.get(i)).unwrap_or("").to_string();
         let date = get(ci_date);
-        let author_name = get(ci_author);
+        let author_full = get(ci_author);
+        // Older exports write "name#1234".
+        let author_name = match author_full.rsplit_once('#') {
+            Some((n, d)) if d.len() == 4 && d.chars().all(|c| c.is_ascii_digit()) => n.to_string(),
+            _ => author_full.clone(),
+        };
         let author_id = {
             let a = get(ci_aid);
-            if a.is_empty() { format!("csvauthor:{}", short_hash(&author_name)) } else { a }
+            if a.is_empty() { format!("csvauthor:{}", short_hash(&author_full)) } else { a }
         };
         let content = get(ci_content);
         let ts = parse_ts(&date);
@@ -102,7 +107,7 @@ pub fn import_csv(path: &Path, w: &mut Writer, progress: &mut dyn FnMut(&str, u6
             kind: "Default".into(),
             timestamp: ts.map(|t| chrono::DateTime::from_timestamp_millis(t).unwrap().to_rfc3339()).unwrap_or_default(),
             content,
-            author: Author { id: author_id, name: author_name.split('#').next().unwrap_or("").to_string(), ..Default::default() },
+            author: Author { id: author_id, name: author_name, ..Default::default() },
             attachments,
             reactions: parse_reactions(&get(ci_react)),
             ..Default::default()
