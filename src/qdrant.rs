@@ -166,6 +166,20 @@ impl Qdrant {
         }
     }
 
+    /// Names of all collections on this server.
+    pub async fn list_collections(&self) -> Result<Vec<String>> {
+        let v = Self::check(self.get(format!("{}/collections", self.url))?.send().await?).await?;
+        Ok(v.pointer("/result/collections")
+            .and_then(|c| c.as_array())
+            .map(|a| a.iter().filter_map(|c| c.get("name").and_then(|n| n.as_str()).map(String::from)).collect())
+            .unwrap_or_default())
+    }
+
+    /// Same server, different collection.
+    pub fn with_collection(&self, name: &str) -> Qdrant {
+        Qdrant { url: self.url.clone(), collection: name.to_string(), key: self.key.clone(), blocked: self.blocked.clone(), client: self.client.clone() }
+    }
+
     pub async fn drop_collection(&self) -> Result<()> {
         let _ = self.req(reqwest::Method::DELETE, self.c(""))?.send().await?;
         Ok(())

@@ -187,7 +187,7 @@ pub fn counts(c: &Connection) -> Result<BTreeMap<String, i64>> {
     Ok(m)
 }
 
-fn slug(s: &str) -> String {
+pub(crate) fn slug(s: &str) -> String {
     let s: String = s.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
     let s = s.trim_matches('-').to_string();
     if s.is_empty() { "chat".into() } else { s.chars().take(60).collect() }

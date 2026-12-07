@@ -17,15 +17,34 @@ pub struct DeleteReport {
     pub summaries: usize,
     pub summary_files: usize,
     pub qdrant_cleared: bool,
+    pub qdrant_collections: Vec<String>,
+    pub temp_files: usize,
 }
 
 pub async fn delete_chat(cfg: &Config, db: &Db, channel_id: &str) -> Result<DeleteReport> {
     let mut rep = DeleteReport { channel_id: channel_id.to_string(), ..Default::default() };
     // Qdrant first: if it is unreachable we stop before touching SQLite, so
     // the chat can be deleted again once Qdrant is back.
+    // Every collection this app made, including pairs from earlier embedding
+    // models (named `{prefix}_{model}[_dN]_{messages|windows}`).
+    let probe = Qdrant::from_config(cfg, "messages");
+    let prefix = format!("{}_", cfg.qdrant.collection_prefix);
+    let mut names: Vec<String> = probe
+        .list_collections()
+        .await?
+        .into_iter()
+        .filter(|n| n.starts_with(&prefix) && (n.ends_with("_messages") || n.ends_with("_windows")))
+        .collect();
     for kind in ["messages", "windows"] {
-        Qdrant::from_config(cfg, kind).delete_channel(channel_id).await?;
+        let n = cfg.collection(kind);
+        if !names.contains(&n) {
+            names.push(n);
+        }
     }
+    for n in &names {
+        probe.with_collection(n).delete_channel(channel_id).await?;
+    }
+    rep.qdrant_collections = names;
     rep.qdrant_cleared = true;
     let mut c = db.conn()?;
     let paths: Vec<String> = c.prepare("SELECT path FROM summaries WHERE channel_id=?1")?.query_map([channel_id], |r| r.get(0))?.collect::<Result<_, _>>()?;
@@ -47,17 +66,68 @@ pub async fn delete_chat(cfg: &Config, db: &Db, channel_id: &str) -> Result<Dele
     }
     tx.execute("DELETE FROM authors WHERE id NOT IN (SELECT DISTINCT author_id FROM messages)", [])?;
     tx.commit()?;
-    for p in paths {
-        let p = std::path::Path::new(&p);
-        if p.starts_with(cfg.summaries_dir()) || p.canonicalize().ok().zip(cfg.summaries_dir().canonicalize().ok()).map(|(a, b)| a.starts_with(b)).unwrap_or(false) {
+    let sum_root = cfg.summaries_dir();
+    let root_real = sum_root.canonicalize().unwrap_or_else(|_| sum_root.clone());
+    let inside = |p: &std::path::Path| p.starts_with(&sum_root) || p.canonicalize().ok().map(|a| a.starts_with(&root_real)).unwrap_or(false);
+    let mut chat_dirs: Vec<std::path::PathBuf> = vec![];
+    for p in &paths {
+        let p = std::path::Path::new(p);
+        if inside(p) {
             if std::fs::remove_file(p).is_ok() {
                 rep.summary_files += 1;
             }
+            // <chat dir>/<level>/<period>.md
             if let Some(d) = p.parent().and_then(|l| l.parent()) {
-                for sub in ["day", "week", "month"] {
-                    let _ = std::fs::remove_dir(d.join(sub));
+                chat_dirs.push(d.to_path_buf());
+            }
+        }
+    }
+    // Temp files left by a crash between write and rename (`<period>.md.tmp`)
+    // hold summary text too. Also find chat folders (`<name>-<channel id>`)
+    // even when no summary row points at them.
+    if let Ok(guilds) = std::fs::read_dir(&sum_root) {
+        let suffix = format!("-{}", slug_for_match(channel_id));
+        for g in guilds.filter_map(|e| e.ok()) {
+            if !g.path().is_dir() || g.file_type().map(|t| t.is_symlink()).unwrap_or(true) {
+                continue;
+            }
+            if let Ok(chs) = std::fs::read_dir(g.path()) {
+                for ch in chs.filter_map(|e| e.ok()) {
+                    let name = ch.file_name().to_string_lossy().to_string();
+                    if ch.path().is_dir() && !ch.file_type().map(|t| t.is_symlink()).unwrap_or(true) && name.ends_with(&suffix) {
+                        chat_dirs.push(ch.path());
+                    }
                 }
-                let _ = std::fs::remove_dir(d);
+            }
+        }
+    }
+    chat_dirs.sort();
+    chat_dirs.dedup();
+    for d in &chat_dirs {
+        if !inside(d) {
+            continue;
+        }
+        for sub in ["day", "week", "month"] {
+            let lvl = d.join(sub);
+            if lvl.is_symlink() {
+                continue;
+            }
+            if let Ok(files) = std::fs::read_dir(&lvl) {
+                for f in files.filter_map(|e| e.ok()) {
+                    let n = f.file_name().to_string_lossy().to_string();
+                    if n.ends_with(".md.tmp") && f.file_type().map(|t| t.is_file() || t.is_symlink()).unwrap_or(false) {
+                        if std::fs::remove_file(f.path()).is_ok() {
+                            rep.temp_files += 1;
+                        }
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir(&lvl); // only if empty
+        }
+        let _ = std::fs::remove_dir(d);
+        if let Some(g) = d.parent() {
+            if g != sum_root && g.starts_with(&sum_root) {
+                let _ = std::fs::remove_dir(g);
             }
         }
     }
@@ -65,4 +135,9 @@ pub async fn delete_chat(cfg: &Config, db: &Db, channel_id: &str) -> Result<Dele
     let c = db.conn()?;
     c.execute_batch("INSERT INTO messages_fts(messages_fts) VALUES('optimize'); PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")?;
     Ok(rep)
+}
+
+/// Same sanitising as the summarizer uses for folder names.
+fn slug_for_match(s: &str) -> String {
+    crate::summarizer::slug(s)
 }
