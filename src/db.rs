@@ -1,0 +1,198 @@
+//! SQLite storage. One file, WAL mode, FTS5 external-content index over
+//! message text. Connections are cheap; open one per blocking task.
+
+use anyhow::Result;
+use rusqlite::Connection;
+use std::path::{Path, PathBuf};
+
+pub const SCHEMA_VERSION: i64 = 1;
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS guilds(id TEXT PRIMARY KEY, name TEXT NOT NULL, icon_url TEXT);
+CREATE TABLE IF NOT EXISTS channels(
+  id TEXT PRIMARY KEY, guild_id TEXT NOT NULL, name TEXT NOT NULL, type TEXT,
+  category TEXT, category_id TEXT, topic TEXT);
+CREATE TABLE IF NOT EXISTS authors(
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, nickname TEXT, discriminator TEXT,
+  color TEXT, is_bot INTEGER NOT NULL DEFAULT 0, avatar_url TEXT, roles_json TEXT);
+CREATE TABLE IF NOT EXISTS messages(
+  rowid INTEGER PRIMARY KEY,
+  id TEXT NOT NULL UNIQUE,
+  channel_id TEXT NOT NULL,
+  author_id TEXT NOT NULL,
+  ts INTEGER NOT NULL,
+  ts_edited INTEGER,
+  call_ended INTEGER,
+  type TEXT,
+  is_pinned INTEGER NOT NULL DEFAULT 0,
+  content TEXT NOT NULL DEFAULT '',
+  reply_to TEXT,
+  has_attachment INTEGER NOT NULL DEFAULT 0,
+  attachments_json TEXT, embeds_json TEXT, stickers_json TEXT,
+  reactions_json TEXT, mentions_json TEXT, inline_emojis_json TEXT);
+CREATE INDEX IF NOT EXISTS idx_msg_channel_ts ON messages(channel_id, ts);
+CREATE INDEX IF NOT EXISTS idx_msg_author_ts ON messages(author_id, ts);
+CREATE INDEX IF NOT EXISTS idx_msg_ts ON messages(ts);
+CREATE INDEX IF NOT EXISTS idx_msg_reply ON messages(reply_to);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+  content, content='messages', content_rowid='rowid',
+  tokenize='unicode61 remove_diacritics 2');
+CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+  INSERT INTO messages_fts(rowid, content) VALUES (new.rowid, new.content);
+END;
+CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
+  INSERT INTO messages_fts(messages_fts, rowid, content) VALUES('delete', old.rowid, old.content);
+END;
+CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE OF content ON messages BEGIN
+  INSERT INTO messages_fts(messages_fts, rowid, content) VALUES('delete', old.rowid, old.content);
+  INSERT INTO messages_fts(rowid, content) VALUES (new.rowid, new.content);
+END;
+
+CREATE TABLE IF NOT EXISTS reactions(
+  message_rowid INTEGER NOT NULL, emoji TEXT NOT NULL, emoji_id TEXT, count INTEGER NOT NULL,
+  PRIMARY KEY(message_rowid, emoji));
+
+CREATE TABLE IF NOT EXISTS import_files(
+  path TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, status TEXT NOT NULL,
+  messages_done INTEGER NOT NULL DEFAULT 0, channel_id TEXT,
+  started_at INTEGER, finished_at INTEGER, error TEXT);
+
+CREATE TABLE IF NOT EXISTS chunks(
+  id INTEGER PRIMARY KEY, channel_id TEXT NOT NULL, guild_id TEXT NOT NULL,
+  first_rowid INTEGER NOT NULL, last_rowid INTEGER NOT NULL,
+  first_ts INTEGER NOT NULL, last_ts INTEGER NOT NULL,
+  message_rowids TEXT NOT NULL, author_ids TEXT NOT NULL,
+  has_attachment INTEGER NOT NULL, text TEXT NOT NULL,
+  embed_model TEXT);
+CREATE INDEX IF NOT EXISTS idx_chunks_channel ON chunks(channel_id, first_ts);
+CREATE INDEX IF NOT EXISTS idx_chunks_pending ON chunks(embed_model);
+CREATE TABLE IF NOT EXISTS chunk_state(
+  channel_id TEXT PRIMARY KEY, msg_count INTEGER NOT NULL, last_ts INTEGER NOT NULL);
+
+CREATE TABLE IF NOT EXISTS summary_jobs(
+  id INTEGER PRIMARY KEY, channel_id TEXT NOT NULL, level TEXT NOT NULL, period TEXT NOT NULL,
+  period_start INTEGER NOT NULL, period_end INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
+  input_sig TEXT, error TEXT, updated_at INTEGER,
+  UNIQUE(channel_id, level, period));
+CREATE INDEX IF NOT EXISTS idx_jobs_status ON summary_jobs(status, level);
+CREATE TABLE IF NOT EXISTS job_deps(job_id INTEGER NOT NULL, dep_id INTEGER NOT NULL, PRIMARY KEY(job_id, dep_id));
+CREATE TABLE IF NOT EXISTS summaries(
+  channel_id TEXT NOT NULL, level TEXT NOT NULL, period TEXT NOT NULL,
+  period_start INTEGER NOT NULL, period_end INTEGER NOT NULL,
+  path TEXT NOT NULL, content TEXT NOT NULL, model TEXT, created_at INTEGER,
+  PRIMARY KEY(channel_id, level, period));
+CREATE VIRTUAL TABLE IF NOT EXISTS summaries_fts USING fts5(
+  content, channel_id UNINDEXED, level UNINDEXED, period UNINDEXED);
+
+CREATE TABLE IF NOT EXISTS cloud_optin(channel_id TEXT PRIMARY KEY, enabled_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS worker_state(name TEXT PRIMARY KEY, paused INTEGER NOT NULL DEFAULT 0, updated_at INTEGER);
+"#;
+
+#[derive(Clone, Debug)]
+pub struct Db {
+    pub path: PathBuf,
+}
+
+impl Db {
+    pub fn open(path: &Path) -> Result<Db> {
+        if let Some(dir) = path.parent() {
+            if !dir.as_os_str().is_empty() {
+                std::fs::create_dir_all(dir)?;
+            }
+        }
+        let db = Db { path: path.to_path_buf() };
+        let c = db.conn()?;
+        c.execute_batch(SCHEMA)?;
+        c.execute(
+            "INSERT INTO meta(key,value) VALUES('schema_version',?1) ON CONFLICT(key) DO NOTHING",
+            [SCHEMA_VERSION.to_string()],
+        )?;
+        Ok(db)
+    }
+
+    pub fn conn(&self) -> Result<Connection> {
+        let c = Connection::open(&self.path)?;
+        c.busy_timeout(std::time::Duration::from_secs(30))?;
+        c.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-65536;",
+        )?;
+        Ok(c)
+    }
+}
+
+pub fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+pub fn meta_get(c: &Connection, key: &str) -> Result<Option<String>> {
+    use rusqlite::OptionalExtension;
+    Ok(c.query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0)).optional()?)
+}
+pub fn meta_set(c: &Connection, key: &str, value: &str) -> Result<()> {
+    c.execute(
+        "INSERT INTO meta(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        [key, value],
+    )?;
+    Ok(())
+}
+
+/// Common message filters, shared by search, stats, RAG and Qdrant.
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
+pub struct Filters {
+    pub guild: Option<String>,
+    pub channel: Option<String>,
+    /// Restrict to a set of channels (used for cloud opt-in enforcement).
+    #[serde(skip)]
+    pub channels_in: Option<Vec<String>>,
+    pub author: Option<String>,
+    /// Unix ms, inclusive.
+    pub from: Option<i64>,
+    /// Unix ms, exclusive.
+    pub to: Option<i64>,
+    pub has_attachment: Option<bool>,
+}
+
+impl Filters {
+    /// SQL fragment over alias `m` (messages) plus params.
+    pub fn sql(&self) -> (String, Vec<rusqlite::types::Value>) {
+        use rusqlite::types::Value;
+        let mut w = vec!["1=1".to_string()];
+        let mut p: Vec<Value> = vec![];
+        if let Some(g) = &self.guild {
+            w.push("m.channel_id IN (SELECT id FROM channels WHERE guild_id=?)".into());
+            p.push(Value::Text(g.clone()));
+        }
+        if let Some(c) = &self.channel {
+            w.push("m.channel_id=?".into());
+            p.push(Value::Text(c.clone()));
+        }
+        if let Some(cs) = &self.channels_in {
+            if cs.is_empty() {
+                w.push("0".into());
+            } else {
+                w.push(format!("m.channel_id IN ({})", vec!["?"; cs.len()].join(",")));
+                p.extend(cs.iter().map(|c| Value::Text(c.clone())));
+            }
+        }
+        if let Some(a) = &self.author {
+            w.push("m.author_id=?".into());
+            p.push(Value::Text(a.clone()));
+        }
+        if let Some(f) = self.from {
+            w.push("m.ts>=?".into());
+            p.push(Value::Integer(f));
+        }
+        if let Some(t) = self.to {
+            w.push("m.ts<?".into());
+            p.push(Value::Integer(t));
+        }
+        if let Some(h) = self.has_attachment {
+            w.push("m.has_attachment=?".into());
+            p.push(Value::Integer(h as i64));
+        }
+        (w.join(" AND "), p)
+    }
+}

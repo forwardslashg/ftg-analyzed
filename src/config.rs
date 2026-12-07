@@ -1,0 +1,295 @@
+//! Configuration. Loaded from `config.toml` (tracked defaults are in
+//! `config.example.toml`) and then `config.local.toml` (git-ignored, the only
+//! file that may hold API keys). Environment variables override API keys.
+
+use anyhow::{Context, Result};
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use crate::llm::secret::Secret;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub data_dir: PathBuf,
+    pub server: ServerCfg,
+    pub qdrant: QdrantCfg,
+    pub ollama: OllamaCfg,
+    pub embedding: EmbeddingCfg,
+    pub summarizer: SummarizerCfg,
+    pub cloud: CloudCfg,
+    pub media: MediaCfg,
+    /// Offset (minutes east of UTC) used for day buckets, heatmaps and
+    /// day/week/month summaries. `None` = the machine's local offset.
+    pub tz_offset_minutes: Option<i32>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct ServerCfg {
+    pub bind: String,
+    pub frontend_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct QdrantCfg {
+    pub url: String,
+    /// The model name is appended, so switching embedding models never mixes
+    /// vectors of different spaces in one collection.
+    pub collection_prefix: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct OllamaCfg {
+    pub url: String,
+    /// PROVISIONAL default; Beatrice's picks go here.
+    pub chat_model: String,
+    /// PROVISIONAL default; Beatrice's picks go here.
+    pub embed_model: String,
+    pub num_ctx: u32,
+    pub keep_alive: String,
+    pub temperature: f32,
+    pub timeout_secs: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct EmbeddingCfg {
+    pub batch_size: usize,
+    /// Window chunking: consecutive messages in one channel are grouped until
+    /// one of these limits is hit.
+    pub window_max_chars: usize,
+    pub window_max_messages: usize,
+    pub window_gap_secs: i64,
+    /// Prefixes some embedding models expect (nomic-embed-text does).
+    pub doc_prefix: String,
+    pub query_prefix: String,
+    /// Pause between batches, to leave the GPU some air.
+    pub batch_delay_ms: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct SummarizerCfg {
+    /// Start the worker inside `serve`.
+    pub autostart: bool,
+    pub concurrency: usize,
+    pub delay_ms: u64,
+    pub max_input_chars: usize,
+    pub max_attempts: i64,
+    /// Defaults to ollama.chat_model.
+    pub model: Option<String>,
+    pub yield_to_embedding: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct CloudCfg {
+    /// Master switch. OFF by default. Even when on, every chat must be opted
+    /// in individually and every request must carry an explicit confirmation.
+    pub enabled: bool,
+    pub providers: BTreeMap<String, ProviderCfg>,
+    /// Only honoured from config.local.toml (git-ignored).
+    #[serde(skip_serializing)]
+    pub keys: BTreeMap<String, Secret>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct ProviderCfg {
+    pub kind: String,
+    pub base_url: String,
+    pub model: String,
+    pub api_key_env: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct MediaCfg {
+    /// Load avatars/attachments from cdn.discordapp.com etc. Off by default:
+    /// fetching them tells Discord's CDN what you are looking at.
+    pub load_remote: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            data_dir: PathBuf::from("data"),
+            server: ServerCfg::default(),
+            qdrant: QdrantCfg::default(),
+            ollama: OllamaCfg::default(),
+            embedding: EmbeddingCfg::default(),
+            summarizer: SummarizerCfg::default(),
+            cloud: CloudCfg::default(),
+            media: MediaCfg::default(),
+            tz_offset_minutes: None,
+        }
+    }
+}
+impl Default for ServerCfg {
+    fn default() -> Self {
+        Self { bind: "127.0.0.1:8484".into(), frontend_dir: PathBuf::from("frontend/dist") }
+    }
+}
+impl Default for QdrantCfg {
+    fn default() -> Self {
+        Self { url: "http://127.0.0.1:6333".into(), collection_prefix: "da_chunks".into() }
+    }
+}
+impl Default for OllamaCfg {
+    fn default() -> Self {
+        Self {
+            url: "http://127.0.0.1:11434".into(),
+            chat_model: "qwen2.5:7b-instruct-q4_K_M".into(),
+            embed_model: "nomic-embed-text".into(),
+            num_ctx: 8192,
+            keep_alive: "10m".into(),
+            temperature: 0.2,
+            timeout_secs: 600,
+        }
+    }
+}
+impl Default for EmbeddingCfg {
+    fn default() -> Self {
+        Self {
+            batch_size: 64,
+            window_max_chars: 1200,
+            window_max_messages: 12,
+            window_gap_secs: 300,
+            doc_prefix: "search_document: ".into(),
+            query_prefix: "search_query: ".into(),
+            batch_delay_ms: 0,
+        }
+    }
+}
+impl Default for SummarizerCfg {
+    fn default() -> Self {
+        Self {
+            autostart: true,
+            concurrency: 1,
+            delay_ms: 3000,
+            max_input_chars: 20000,
+            max_attempts: 3,
+            model: None,
+            yield_to_embedding: true,
+        }
+    }
+}
+impl Default for CloudCfg {
+    fn default() -> Self {
+        let mut providers = BTreeMap::new();
+        let p = |kind: &str, base: &str, model: &str, env: &str| ProviderCfg {
+            kind: kind.into(),
+            base_url: base.into(),
+            model: model.into(),
+            api_key_env: env.into(),
+        };
+        providers.insert("openai".into(), p("openai", "https://api.openai.com/v1", "gpt-4o-mini", "OPENAI_API_KEY"));
+        providers.insert("anthropic".into(), p("anthropic", "https://api.anthropic.com/v1", "claude-3-5-haiku-latest", "ANTHROPIC_API_KEY"));
+        providers.insert("gemini".into(), p("gemini", "https://generativelanguage.googleapis.com/v1beta", "gemini-2.0-flash", "GEMINI_API_KEY"));
+        providers.insert("xai".into(), p("openai", "https://api.x.ai/v1", "grok-3-mini", "XAI_API_KEY"));
+        providers.insert("openrouter".into(), p("openai", "https://openrouter.ai/api/v1", "openai/gpt-4o-mini", "OPENROUTER_API_KEY"));
+        Self { enabled: false, providers, keys: BTreeMap::new() }
+    }
+}
+impl Default for ProviderCfg {
+    fn default() -> Self {
+        Self { kind: "openai".into(), base_url: String::new(), model: String::new(), api_key_env: String::new() }
+    }
+}
+impl Default for MediaCfg {
+    fn default() -> Self {
+        Self { load_remote: false }
+    }
+}
+
+fn merge(base: &mut toml::Value, over: toml::Value) {
+    match (base, over) {
+        (toml::Value::Table(b), toml::Value::Table(o)) => {
+            for (k, v) in o {
+                match b.get_mut(&k) {
+                    Some(bv) => merge(bv, v),
+                    None => {
+                        b.insert(k, v);
+                    }
+                }
+            }
+        }
+        (b, o) => *b = o,
+    }
+}
+
+impl Config {
+    /// Load `path` (if it exists) and the sibling `config.local.toml`.
+    pub fn load(path: Option<&Path>) -> Result<Config> {
+        let main = path.map(PathBuf::from).unwrap_or_else(|| PathBuf::from("config.toml"));
+        let mut value = toml::Value::Table(Default::default());
+        if main.exists() {
+            let text = std::fs::read_to_string(&main).with_context(|| format!("reading {}", main.display()))?;
+            let v: toml::Value = toml::from_str(&text).with_context(|| format!("parsing {}", main.display()))?;
+            if v.get("cloud").and_then(|c| c.get("keys")).is_some() {
+                anyhow::bail!(
+                    "{} contains [cloud.keys]. API keys may only live in config.local.toml (git-ignored) or env vars.",
+                    main.display()
+                );
+            }
+            merge(&mut value, v);
+        }
+        let local = main.with_file_name("config.local.toml");
+        if local.exists() {
+            let text = std::fs::read_to_string(&local).with_context(|| format!("reading {}", local.display()))?;
+            // Never include the file text in the error: it may contain keys.
+            let v: toml::Value = toml::from_str(&text)
+                .map_err(|_| anyhow::anyhow!("could not parse {} (contents not shown, it may hold keys)", local.display()))?;
+            merge(&mut value, v);
+        }
+        let cfg: Config = value.try_into().context("invalid configuration")?;
+        Ok(cfg)
+    }
+
+    pub fn db_path(&self) -> PathBuf {
+        self.data_dir.join("analyzer.sqlite")
+    }
+    pub fn summaries_dir(&self) -> PathBuf {
+        self.data_dir.join("summaries")
+    }
+    pub fn tz_offset_secs(&self) -> i64 {
+        match self.tz_offset_minutes {
+            Some(m) => m as i64 * 60,
+            None => chrono::Local::now().offset().local_minus_utc() as i64,
+        }
+    }
+    pub fn summarizer_model(&self) -> String {
+        self.summarizer.model.clone().unwrap_or_else(|| self.ollama.chat_model.clone())
+    }
+    pub fn collection_name(&self) -> String {
+        let m: String = self
+            .ollama
+            .embed_model
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        format!("{}_{}", self.qdrant.collection_prefix, m)
+    }
+
+    /// Resolve a provider key: env var first, then config.local.toml.
+    pub fn provider_key(&self, name: &str) -> Option<Secret> {
+        let p = self.cloud.providers.get(name)?;
+        if !p.api_key_env.is_empty() {
+            if let Ok(v) = std::env::var(&p.api_key_env) {
+                if !v.trim().is_empty() {
+                    return Some(Secret::new(v.trim().to_string()));
+                }
+            }
+        }
+        self.cloud.keys.get(name).cloned().filter(|s| !s.expose().is_empty())
+    }
+
+    /// Every key currently resolvable, for error redaction.
+    pub fn all_keys(&self) -> Vec<Secret> {
+        self.cloud.providers.keys().filter_map(|n| self.provider_key(n)).collect()
+    }
+}

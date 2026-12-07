@@ -1,0 +1,15 @@
+/target
+/data
+/bin
+/frontend/node_modules
+/frontend/dist
+/fixtures-out
+/config.toml
+/config.local.toml
+*.local.toml
+*.sqlite
+*.sqlite-*
+.env
+.env.*
+qdrant-data/
+*.log

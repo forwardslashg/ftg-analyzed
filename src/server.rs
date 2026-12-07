@@ -1,0 +1,472 @@
+//! HTTP API + static frontend. Binds to 127.0.0.1 by default.
+
+use axum::{
+    extract::{Path, Query, State},
+    http::{header, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use tower_http::services::{ServeDir, ServeFile};
+
+use crate::config::Config;
+use crate::db::{Db, Filters};
+use crate::embed::{run_embedding, EmbedHandle};
+use crate::llm::{ollama::Ollama, ChatMsg, LlmError};
+use crate::messages::{channel_page, PageQuery};
+use crate::privacy;
+use crate::qdrant::Qdrant;
+use crate::rag::{ask, AskError, AskRequest};
+use crate::search::{search, SearchRequest};
+use crate::summarizer::{self, Summarizer};
+
+#[derive(Clone)]
+pub struct AppState {
+    pub cfg: Arc<Config>,
+    pub db: Db,
+    pub embed: EmbedHandle,
+    pub summ: Summarizer,
+}
+
+pub struct ApiError(StatusCode, String);
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({"error": self.1}))).into_response()
+    }
+}
+impl From<anyhow::Error> for ApiError {
+    fn from(e: anyhow::Error) -> Self {
+        ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))
+    }
+}
+impl From<rusqlite::Error> for ApiError {
+    fn from(e: rusqlite::Error) -> Self {
+        ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+    }
+}
+impl From<LlmError> for ApiError {
+    fn from(e: LlmError) -> Self {
+        let code = match e {
+            LlmError::CloudDisabled | LlmError::NotOptedIn(_) | LlmError::NotConfirmed | LlmError::NoKey(_) => StatusCode::FORBIDDEN,
+            LlmError::UnknownProvider(_) => StatusCode::BAD_REQUEST,
+            LlmError::Request(_) => StatusCode::BAD_GATEWAY,
+        };
+        ApiError(code, e.to_string())
+    }
+}
+impl From<AskError> for ApiError {
+    fn from(e: AskError) -> Self {
+        match e {
+            AskError::Llm(l) => l.into(),
+            AskError::Other(o) => o.into(),
+            AskError::Sql(o) => o.into(),
+        }
+    }
+}
+
+type R<T> = Result<Json<T>, ApiError>;
+
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> anyhow::Result<T> + Send + 'static) -> Result<T, ApiError> {
+    tokio::task::spawn_blocking(f).await.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?.map_err(Into::into)
+}
+
+pub fn router(st: AppState) -> Router {
+    let dist = st.cfg.server.frontend_dir.clone();
+    let api = Router::new()
+        .route("/health", get(health))
+        .route("/guilds", get(guilds))
+        .route("/channels/{id}/messages", get(messages))
+        .route("/messages/{rowid}", get(message_ctx))
+        .route("/authors", get(authors))
+        .route("/search", get(search_h))
+        .route("/stats", get(stats_h))
+        .route("/stats/narrative", post(narrative))
+        .route("/ask", post(ask_h))
+        .route("/summaries", get(summaries))
+        .route("/summaries/item", get(summary_item))
+        .route("/summarizer/status", get(sum_status))
+        .route("/summarizer/pause", post(sum_pause))
+        .route("/summarizer/resume", post(sum_resume))
+        .route("/summarizer/plan", post(sum_plan))
+        .route("/embed/status", get(embed_status))
+        .route("/embed/start", post(embed_start))
+        .route("/cloud", get(cloud_status))
+        .route("/cloud/optin/{channel}", post(cloud_optin))
+        .route("/imports", get(imports))
+        .route("/media/{rowid}/{idx}", get(media));
+    let index = dist.join("index.html");
+    Router::new()
+        .nest("/api", api)
+        .fallback_service(ServeDir::new(&dist).not_found_service(ServeFile::new(index)))
+        .with_state(st)
+}
+
+async fn health(State(s): State<AppState>) -> R<Value> {
+    let ol = Ollama::from_config(&s.cfg);
+    let q = Qdrant::new(&s.cfg.qdrant.url, &s.cfg.collection_name());
+    let (models, qok) = tokio::join!(ol.health(), q.healthy());
+    let db = s.db.clone();
+    let counts = blocking(move || {
+        let c = db.conn()?;
+        let m: i64 = c.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
+        let ch: i64 = c.query_row("SELECT COUNT(*) FROM channels", [], |r| r.get(0))?;
+        Ok((m, ch))
+    })
+    .await?;
+    Ok(Json(json!({
+        "messages": counts.0, "channels": counts.1,
+        "ollama": {"ok": models.is_ok(), "url": s.cfg.ollama.url, "models": models.unwrap_or_default(),
+                   "chat_model": s.cfg.ollama.chat_model, "embed_model": s.cfg.ollama.embed_model,
+                   "summarizer_model": s.cfg.summarizer_model()},
+        "qdrant": {"ok": qok, "url": s.cfg.qdrant.url, "collection": s.cfg.collection_name()},
+        "media": {"load_remote": s.cfg.media.load_remote},
+        "tz_offset_secs": s.cfg.tz_offset_secs(),
+    })))
+}
+
+async fn guilds(State(s): State<AppState>) -> R<Value> {
+    let db = s.db.clone();
+    Ok(Json(
+        blocking(move || {
+            let c = db.conn()?;
+            let mut gs: Vec<Value> = c
+                .prepare("SELECT id, name, icon_url FROM guilds ORDER BY CASE WHEN id='0' THEN 0 ELSE 1 END, name")?
+                .query_map([], |r| Ok(json!({"id": r.get::<_, String>(0)?, "name": r.get::<_, String>(1)?, "icon_url": r.get::<_, Option<String>>(2)?, "channels": []})))?
+                .collect::<Result<_, _>>()?;
+            let optin = privacy::opted_in(&c)?;
+            let mut st = c.prepare(
+                "SELECT ch.id, ch.guild_id, ch.name, ch.type, ch.category, ch.topic,
+                        (SELECT COUNT(*) FROM messages m WHERE m.channel_id=ch.id), (SELECT MAX(ts) FROM messages m WHERE m.channel_id=ch.id)
+                 FROM channels ch ORDER BY ch.category, ch.name",
+            )?;
+            let rows = st.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(1)?,
+                    json!({"id": r.get::<_, String>(0)?, "name": r.get::<_, String>(2)?, "type": r.get::<_, Option<String>>(3)?,
+                           "category": r.get::<_, Option<String>>(4)?, "topic": r.get::<_, Option<String>>(5)?,
+                           "message_count": r.get::<_, i64>(6)?, "last_ts": r.get::<_, Option<i64>>(7)?}),
+                ))
+            })?;
+            for row in rows {
+                let (gid, mut ch) = row?;
+                ch["cloud_opt_in"] = json!(optin.contains(&ch["id"].as_str().unwrap_or("").to_string()));
+                if let Some(g) = gs.iter_mut().find(|g| g["id"] == gid) {
+                    g["channels"].as_array_mut().unwrap().push(ch);
+                }
+            }
+            Ok(json!(gs))
+        })
+        .await?,
+    ))
+}
+
+async fn messages(State(s): State<AppState>, Path(id): Path<String>, Query(q): Query<PageQuery>) -> R<Value> {
+    let db = s.db.clone();
+    Ok(Json(blocking(move || Ok(json!(channel_page(&db.conn()?, &id, &q)?))).await?))
+}
+
+async fn message_ctx(State(s): State<AppState>, Path(rowid): Path<i64>) -> R<Value> {
+    let db = s.db.clone();
+    Ok(Json(
+        blocking(move || {
+            let c = db.conn()?;
+            let ch: String = c.query_row("SELECT channel_id FROM messages WHERE rowid=?1", [rowid], |r| r.get(0))?;
+            Ok(json!({"channel_id": ch, "messages": channel_page(&c, &ch, &PageQuery { around: Some(rowid), limit: Some(100), ..Default::default() })?}))
+        })
+        .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct AuthorsQ {
+    q: Option<String>,
+    channel: Option<String>,
+}
+async fn authors(State(s): State<AppState>, Query(q): Query<AuthorsQ>) -> R<Value> {
+    let db = s.db.clone();
+    Ok(Json(
+        blocking(move || {
+            let c = db.conn()?;
+            let like = format!("%{}%", q.q.unwrap_or_default());
+            let mut st = c.prepare(
+                "SELECT a.id, a.name, a.nickname, a.avatar_url, a.color, COUNT(m.rowid) n FROM authors a JOIN messages m ON m.author_id=a.id
+                 WHERE (a.name LIKE ?1 OR a.nickname LIKE ?1) AND (?2 IS NULL OR m.channel_id=?2)
+                 GROUP BY a.id ORDER BY n DESC LIMIT 200",
+            )?;
+            let v: Vec<Value> = st
+                .query_map(rusqlite::params![like, q.channel], |r| {
+                    Ok(json!({"id": r.get::<_, String>(0)?, "name": r.get::<_, String>(1)?, "nickname": r.get::<_, Option<String>>(2)?,
+                              "avatar_url": r.get::<_, Option<String>>(3)?, "color": r.get::<_, Option<String>>(4)?, "messages": r.get::<_, i64>(5)?}))
+                })?
+                .collect::<Result<_, _>>()?;
+            Ok(json!(v))
+        })
+        .await?,
+    ))
+}
+
+async fn search_h(State(s): State<AppState>, Query(q): Query<SearchRequest>) -> R<Value> {
+    Ok(Json(json!(search(&s.cfg, &s.db, &q).await?)))
+}
+
+#[derive(Deserialize)]
+struct StatsQ {
+    #[serde(flatten)]
+    f: Filters,
+    bucket: Option<String>,
+    tz_offset_secs: Option<i64>,
+}
+async fn stats_h(State(s): State<AppState>, Query(q): Query<StatsQ>) -> R<Value> {
+    let db = s.db.clone();
+    let off = q.tz_offset_secs.unwrap_or(s.cfg.tz_offset_secs());
+    Ok(Json(blocking(move || Ok(json!(crate::stats::compute(&db.conn()?, &q.f, off, q.bucket.as_deref())?))).await?))
+}
+
+#[derive(Deserialize)]
+struct NarrativeReq {
+    #[serde(default)]
+    filters: Filters,
+    provider: Option<String>,
+    #[serde(default)]
+    confirm_cloud: bool,
+}
+async fn narrative(State(s): State<AppState>, Json(r): Json<NarrativeReq>) -> R<Value> {
+    let mut f = r.filters.clone();
+    let provider = {
+        let c = s.db.conn()?;
+        privacy::gate(&s.cfg, &c, r.provider.as_deref(), r.confirm_cloud, &mut f)?
+    };
+    let db = s.db.clone();
+    let off = s.cfg.tz_offset_secs();
+    let f2 = f.clone();
+    let digest = blocking(move || Ok(crate::stats::digest(&crate::stats::compute(&db.conn()?, &f2, off, None)?))).await?;
+    let text = provider
+        .chat(&[
+            ChatMsg::system("You are a data analyst. Write a short, friendly narrative (3-6 short paragraphs, Markdown) about these Discord chat statistics. Only use the numbers given; point out patterns, peaks and notable people."),
+            ChatMsg::user(digest.clone()),
+        ])
+        .await?;
+    // Only aggregate numbers and names (no message text) are sent for narratives.
+    Ok(Json(json!({"narrative": text, "provider": provider.label(), "left_machine": !provider.is_local(), "digest": digest})))
+}
+
+async fn ask_h(State(s): State<AppState>, Json(r): Json<AskRequest>) -> R<Value> {
+    Ok(Json(json!(ask(&s.cfg, &s.db, r).await?)))
+}
+
+#[derive(Deserialize)]
+struct SumQ {
+    channel: Option<String>,
+    level: Option<String>,
+    guild: Option<String>,
+}
+async fn summaries(State(s): State<AppState>, Query(q): Query<SumQ>) -> R<Value> {
+    let db = s.db.clone();
+    Ok(Json(
+        blocking(move || {
+            let c = db.conn()?;
+            let mut st = c.prepare(
+                "SELECT j.channel_id, ch.name, j.level, j.period, j.status, j.period_start, j.period_end, s.path, j.error,
+                        CASE WHEN s.content IS NULL THEN NULL ELSE substr(s.content, 1, 400) END
+                 FROM summary_jobs j LEFT JOIN summaries s ON s.channel_id=j.channel_id AND s.level=j.level AND s.period=j.period
+                 LEFT JOIN channels ch ON ch.id=j.channel_id
+                 WHERE (?1 IS NULL OR j.channel_id=?1) AND (?2 IS NULL OR j.level=?2) AND (?3 IS NULL OR ch.guild_id=?3)
+                 ORDER BY j.period_start DESC, CASE j.level WHEN 'month' THEN 0 WHEN 'week' THEN 1 ELSE 2 END LIMIT 2000",
+            )?;
+            let v: Vec<Value> = st
+                .query_map(rusqlite::params![q.channel, q.level, q.guild], |r| {
+                    Ok(json!({"channel_id": r.get::<_, String>(0)?, "channel_name": r.get::<_, Option<String>>(1)?, "level": r.get::<_, String>(2)?,
+                              "period": r.get::<_, String>(3)?, "status": r.get::<_, String>(4)?, "period_start": r.get::<_, i64>(5)?,
+                              "period_end": r.get::<_, i64>(6)?, "path": r.get::<_, Option<String>>(7)?, "error": r.get::<_, Option<String>>(8)?,
+                              "preview": r.get::<_, Option<String>>(9)?}))
+                })?
+                .collect::<Result<_, _>>()?;
+            Ok(json!(v))
+        })
+        .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct SumItemQ {
+    channel: String,
+    level: String,
+    period: String,
+}
+async fn summary_item(State(s): State<AppState>, Query(q): Query<SumItemQ>) -> R<Value> {
+    let db = s.db.clone();
+    Ok(Json(
+        blocking(move || {
+            let c = db.conn()?;
+            let v = c.query_row(
+                "SELECT content, path, model, created_at FROM summaries WHERE channel_id=?1 AND level=?2 AND period=?3",
+                rusqlite::params![q.channel, q.level, q.period],
+                |r| Ok(json!({"content": r.get::<_, String>(0)?, "path": r.get::<_, String>(1)?, "model": r.get::<_, Option<String>>(2)?, "created_at": r.get::<_, Option<i64>>(3)?})),
+            )?;
+            Ok(v)
+        })
+        .await?,
+    ))
+}
+
+async fn sum_status(State(s): State<AppState>) -> R<Value> {
+    let db = s.db.clone();
+    let counts = blocking(move || {
+        let c = db.conn()?;
+        Ok((summarizer::counts(&c)?, summarizer::is_paused(&c)?))
+    })
+    .await?;
+    let mut st = s.summ.status.lock().unwrap().clone();
+    st.counts = counts.0;
+    st.paused = counts.1;
+    Ok(Json(json!({"status": st, "delay_ms": s.cfg.summarizer.delay_ms, "concurrency": s.cfg.summarizer.concurrency, "model": s.cfg.summarizer_model(), "local_only": true})))
+}
+async fn sum_pause(State(s): State<AppState>) -> R<Value> {
+    summarizer::set_paused(&s.db.conn()?, true)?;
+    Ok(Json(json!({"paused": true})))
+}
+async fn sum_resume(State(s): State<AppState>) -> R<Value> {
+    summarizer::set_paused(&s.db.conn()?, false)?;
+    Ok(Json(json!({"paused": false})))
+}
+async fn sum_plan(State(s): State<AppState>) -> R<Value> {
+    let db = s.db.clone();
+    let off = s.cfg.tz_offset_secs();
+    Ok(Json(blocking(move || Ok(json!(summarizer::plan(&mut db.conn()?, off)?))).await?))
+}
+
+async fn embed_status(State(s): State<AppState>) -> R<Value> {
+    let st = s.embed.status.lock().unwrap().clone();
+    let db = s.db.clone();
+    let model = s.cfg.ollama.embed_model.clone();
+    let (t, d) = blocking(move || crate::embed::counts(&db, &model)).await?;
+    Ok(Json(json!({"running": s.embed.active.load(Ordering::SeqCst), "total_chunks": t, "embedded_chunks": d, "last_error": st.last_error, "model": s.cfg.ollama.embed_model, "collection": s.cfg.collection_name()})))
+}
+
+#[derive(Deserialize, Default)]
+struct EmbedStart {
+    #[serde(default)]
+    rebuild: bool,
+}
+async fn embed_start(State(s): State<AppState>, body: Option<Json<EmbedStart>>) -> R<Value> {
+    if s.embed.active.load(Ordering::SeqCst) {
+        return Ok(Json(json!({"started": false, "reason": "already running"})));
+    }
+    let rebuild = body.map(|b| b.0.rebuild).unwrap_or(false);
+    let st = s.clone();
+    tokio::spawn(async move {
+        if let Err(e) = run_embedding(&st.cfg, &st.db, &st.embed, rebuild, None).await {
+            tracing::warn!("embedding failed: {e:#}");
+        }
+    });
+    Ok(Json(json!({"started": true})))
+}
+
+async fn cloud_status(State(s): State<AppState>) -> R<Value> {
+    let providers: Vec<Value> = s
+        .cfg
+        .cloud
+        .providers
+        .iter()
+        .map(|(n, p)| json!({"name": n, "model": p.model, "base_url": p.base_url, "key_configured": s.cfg.provider_key(n).is_some()}))
+        .collect();
+    let opted = privacy::opted_in(&s.db.conn()?)?;
+    Ok(Json(json!({"enabled": s.cfg.cloud.enabled, "providers": providers, "opted_in_channels": opted})))
+}
+
+#[derive(Deserialize)]
+struct OptIn {
+    enabled: bool,
+}
+async fn cloud_optin(State(s): State<AppState>, Path(ch): Path<String>, Json(b): Json<OptIn>) -> R<Value> {
+    privacy::set_opt_in(&s.db.conn()?, &ch, b.enabled)?;
+    Ok(Json(json!({"channel": ch, "enabled": b.enabled})))
+}
+
+async fn imports(State(s): State<AppState>) -> R<Value> {
+    let db = s.db.clone();
+    Ok(Json(
+        blocking(move || {
+            let c = db.conn()?;
+            let v: Vec<Value> = c
+                .prepare("SELECT path, status, messages_done, channel_id, started_at, finished_at, error FROM import_files ORDER BY path")?
+                .query_map([], |r| {
+                    Ok(json!({"path": r.get::<_, String>(0)?, "status": r.get::<_, String>(1)?, "messages": r.get::<_, i64>(2)?, "channel_id": r.get::<_, Option<String>>(3)?,
+                              "started_at": r.get::<_, Option<i64>>(4)?, "finished_at": r.get::<_, Option<i64>>(5)?, "error": r.get::<_, Option<String>>(6)?}))
+                })?
+                .collect::<Result<_, _>>()?;
+            Ok(json!(v))
+        })
+        .await?,
+    ))
+}
+
+/// Serve a locally downloaded attachment (DiscordChatExporter `--media`).
+/// Only paths recorded at import time and inside an imported export folder.
+async fn media(State(s): State<AppState>, Path((rowid, idx)): Path<(i64, usize)>) -> Result<Response, ApiError> {
+    let db = s.db.clone();
+    let (bytes, mime) = blocking(move || {
+        let c = db.conn()?;
+        let att: Option<String> = c.query_row("SELECT attachments_json FROM messages WHERE rowid=?1", [rowid], |r| r.get(0))?;
+        let v: Vec<Value> = att.and_then(|a| serde_json::from_str(&a).ok()).unwrap_or_default();
+        let p = v.get(idx).and_then(|a| a.get("localPath")).and_then(|p| p.as_str()).ok_or_else(|| anyhow::anyhow!("no local file"))?;
+        let p = std::fs::canonicalize(p)?;
+        let roots: Vec<std::path::PathBuf> = c
+            .prepare("SELECT path FROM import_files")?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .filter_map(|r| r.ok())
+            .filter_map(|f| std::path::Path::new(&f).parent().map(|d| d.to_path_buf()))
+            .collect();
+        if !roots.iter().any(|r| p.starts_with(r)) {
+            anyhow::bail!("path outside imported export folders");
+        }
+        let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        let mime = match ext.as_str() {
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "gif" => "image/gif",
+            "webp" => "image/webp",
+            "mp4" => "video/mp4",
+            "webm" => "video/webm",
+            "mp3" => "audio/mpeg",
+            "ogg" => "audio/ogg",
+            _ => "application/octet-stream",
+        };
+        Ok((std::fs::read(&p)?, mime))
+    })
+    .await
+    .map_err(|e| ApiError(StatusCode::NOT_FOUND, e.1))?;
+    Ok(([(header::CONTENT_TYPE, mime), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], bytes).into_response())
+}
+
+pub async fn serve(cfg: Config) -> anyhow::Result<()> {
+    let db = Db::open(&cfg.db_path())?;
+    let embed = EmbedHandle::default();
+    let summ = Summarizer::new(cfg.clone(), db.clone(), embed.active.clone());
+    let st = AppState { cfg: Arc::new(cfg.clone()), db, embed, summ: summ.clone() };
+    if cfg.summarizer.autostart {
+        let (recovered, plan) = summ.startup()?;
+        tracing::info!("summarizer: re-queued {recovered} interrupted jobs; plan {plan:?}");
+        for i in 0..cfg.summarizer.concurrency.clamp(1, 4) {
+            let s = summ.clone();
+            tokio::spawn(async move {
+                if i > 0 {
+                    tokio::time::sleep(std::time::Duration::from_secs(i as u64)).await;
+                }
+                if let Err(e) = s.run(false, None).await {
+                    tracing::warn!("summarizer stopped: {e:#}");
+                }
+            });
+        }
+    }
+    let app = router(st);
+    let l = tokio::net::TcpListener::bind(&cfg.server.bind).await?;
+    tracing::info!("listening on http://{}", l.local_addr()?);
+    axum::serve(l, app).await?;
+    Ok(())
+}

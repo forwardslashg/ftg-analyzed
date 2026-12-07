@@ -1,0 +1,17 @@
+pub mod chunks;
+pub mod config;
+pub mod db;
+pub mod embed;
+pub mod fixtures;
+pub mod import;
+pub mod llm;
+pub mod messages;
+pub mod mock_ollama;
+pub mod model;
+pub mod privacy;
+pub mod qdrant;
+pub mod rag;
+pub mod search;
+pub mod server;
+pub mod stats;
+pub mod summarizer;

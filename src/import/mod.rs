@@ -1,0 +1,153 @@
+//! Streaming, idempotent, resumable importer.
+//!
+//! * JSON is parsed with a serde visitor that hands each element of
+//!   `messages[]` to a sink as soon as it is decoded, so memory stays flat no
+//!   matter how big the file is.
+//! * Rows are upserted by Discord message id, so re-importing is idempotent.
+//! * Progress (`messages_done`) is committed together with each batch, so a
+//!   killed import resumes where it stopped. A finished file whose fingerprint
+//!   (size, mtime, head/tail hash) is unchanged is skipped entirely.
+
+pub mod csv_import;
+pub mod json;
+pub mod writer;
+
+use anyhow::{Context, Result};
+use rusqlite::OptionalExtension;
+use sha2::{Digest, Sha256};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+
+use crate::db::{now_ms, Db};
+
+#[derive(Debug, Default, Clone, serde::Serialize)]
+pub struct FileReport {
+    pub path: String,
+    pub status: String,
+    pub messages: u64,
+    pub skipped_resume: u64,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImportOptions {
+    pub batch_size: usize,
+    pub force: bool,
+    /// Testing hook: stop after this many messages as if the process died.
+    pub crash_after: Option<u64>,
+}
+impl Default for ImportOptions {
+    fn default() -> Self {
+        Self { batch_size: 2000, force: false, crash_after: None }
+    }
+}
+
+pub fn fingerprint(path: &Path) -> Result<String> {
+    let meta = std::fs::metadata(path)?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut f = std::fs::File::open(path)?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 65536];
+    let n = f.read(&mut buf)?;
+    h.update(&buf[..n]);
+    if meta.len() > 65536 {
+        f.seek(SeekFrom::End(-(65536.min(meta.len() as i64))))?;
+        let n = f.read(&mut buf)?;
+        h.update(&buf[..n]);
+    }
+    Ok(format!("{}:{}:{}", meta.len(), mtime, hex::encode(&h.finalize()[..12])))
+}
+
+/// Expand directories into the .json/.csv files inside them (non-recursive
+/// into `*_Files` media folders).
+pub fn collect_inputs(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let mut out = vec![];
+    for p in paths {
+        if p.is_dir() {
+            let mut entries: Vec<_> = std::fs::read_dir(p)
+                .with_context(|| format!("listing {}", p.display()))?
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .collect();
+            entries.sort();
+            for e in entries {
+                if e.is_dir() {
+                    continue;
+                }
+                match e.extension().and_then(|x| x.to_str()).map(|s| s.to_ascii_lowercase()) {
+                    Some(x) if x == "json" || x == "csv" => out.push(e),
+                    _ => {}
+                }
+            }
+        } else {
+            out.push(p.clone());
+        }
+    }
+    Ok(out)
+}
+
+pub fn import_paths(db: &Db, paths: &[PathBuf], opts: &ImportOptions, mut progress: impl FnMut(&str, u64)) -> Result<Vec<FileReport>> {
+    let files = collect_inputs(paths)?;
+    let mut reports = vec![];
+    for f in files {
+        let r = import_file(db, &f, opts, &mut progress);
+        match r {
+            Ok(rep) => reports.push(rep),
+            Err(e) => {
+                let msg = format!("{e:#}");
+                let c = db.conn()?;
+                c.execute(
+                    "UPDATE import_files SET status='error', error=?2 WHERE path=?1",
+                    rusqlite::params![f.to_string_lossy(), msg],
+                )?;
+                reports.push(FileReport { path: f.to_string_lossy().into(), status: "error".into(), error: Some(msg), ..Default::default() });
+            }
+        }
+    }
+    Ok(reports)
+}
+
+pub fn import_file(db: &Db, path: &Path, opts: &ImportOptions, progress: &mut dyn FnMut(&str, u64)) -> Result<FileReport> {
+    let abs = std::fs::canonicalize(path).with_context(|| format!("opening {}", path.display()))?;
+    let key = abs.to_string_lossy().to_string();
+    let fp = fingerprint(&abs)?;
+    let mut conn = db.conn()?;
+    let prev: Option<(String, String, i64)> = conn
+        .query_row("SELECT fingerprint,status,messages_done FROM import_files WHERE path=?1", [&key], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .optional()?;
+    let mut resume_from = 0u64;
+    if let Some((pfp, status, done)) = &prev {
+        if !opts.force && pfp == &fp {
+            if status == "done" {
+                return Ok(FileReport { path: key, status: "unchanged".into(), messages: *done as u64, ..Default::default() });
+            }
+            resume_from = *done as u64;
+        }
+    }
+    conn.execute(
+        "INSERT INTO import_files(path,fingerprint,status,messages_done,started_at) VALUES(?1,?2,'in_progress',?3,?4)
+         ON CONFLICT(path) DO UPDATE SET fingerprint=excluded.fingerprint,status='in_progress',messages_done=excluded.messages_done,started_at=excluded.started_at,error=NULL",
+        rusqlite::params![key, fp, resume_from as i64, now_ms()],
+    )?;
+    let is_csv = abs.extension().and_then(|x| x.to_str()).map(|s| s.eq_ignore_ascii_case("csv")).unwrap_or(false);
+    let base_dir = abs.parent().map(Path::to_path_buf).unwrap_or_default();
+    let mut w = writer::Writer::new(&mut conn, &key, opts.batch_size, resume_from, opts.crash_after, base_dir)?;
+    let n = if is_csv {
+        csv_import::import_csv(&abs, &mut w, progress)?
+    } else {
+        json::import_json(&abs, &mut w, progress)?
+    };
+    let channel = w.channel_id.clone();
+    w.finish()?;
+    conn.execute(
+        "UPDATE import_files SET status='done', messages_done=?2, channel_id=?3, finished_at=?4 WHERE path=?1",
+        rusqlite::params![key, n as i64, channel, now_ms()],
+    )?;
+    Ok(FileReport { path: key, status: "imported".into(), messages: n, skipped_resume: resume_from, error: None })
+}
