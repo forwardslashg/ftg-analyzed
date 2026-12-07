@@ -231,14 +231,24 @@ impl<'a> Writer<'a> {
 
     /// DiscordChatExporter with `--media` writes relative paths. Resolve them
     /// against the export file's folder so the server can serve them locally.
+    ///
+    /// A `localPath` supplied by the export file itself is never trusted: it is
+    /// removed first, and only the importer sets it, and only when `url` is a
+    /// safe relative path (a remote http(s) url means a remote attachment).
     fn resolve_attachment(&self, mut a: Value) -> Value {
+        if let Some(obj) = a.as_object_mut() {
+            obj.remove("localPath");
+        }
         if let Some(url) = a.get("url").and_then(|u| u.as_str()).map(str::to_string) {
             let lower = url.to_ascii_lowercase();
             let decoded = url.replace("%20", " ");
             let rel = std::path::Path::new(&decoded);
-            let safe = rel.is_relative() && !rel.components().any(|c| matches!(c, std::path::Component::ParentDir));
+            let safe = rel.is_relative()
+                && !decoded.starts_with('/')
+                && !decoded.starts_with('\\')
+                && !rel.components().any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_)));
             if !(lower.starts_with("http://") || lower.starts_with("https://")) && !url.is_empty() && safe {
-                let p = self.base_dir.join(decoded);
+                let p = self.base_dir.join(&decoded);
                 if let Some(obj) = a.as_object_mut() {
                     obj.insert("localPath".into(), Value::String(p.to_string_lossy().into()));
                 }

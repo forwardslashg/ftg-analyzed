@@ -5,7 +5,7 @@ use anyhow::Result;
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
@@ -92,6 +92,34 @@ CREATE TABLE IF NOT EXISTS cloud_optin(channel_id TEXT PRIMARY KEY, enabled_at I
 CREATE TABLE IF NOT EXISTS worker_state(name TEXT PRIMARY KEY, paused INTEGER NOT NULL DEFAULT 0, updated_at INTEGER);
 "#;
 
+fn has_column(c: &Connection, table: &str, col: &str) -> Result<bool> {
+    let mut st = c.prepare(&format!("PRAGMA table_info({table})"))?;
+    let names: Vec<String> = st.query_map([], |r| r.get::<_, String>(1))?.collect::<Result<_, _>>()?;
+    Ok(names.iter().any(|n| n == col))
+}
+
+/// Additive migrations for databases created by earlier drafts.
+fn migrate(c: &Connection) -> Result<()> {
+    // v2: remember the export folder the user passed (media root) and a full
+    // content hash (dedupe the same export imported from another path).
+    if !has_column(c, "import_files", "root")? {
+        c.execute_batch("ALTER TABLE import_files ADD COLUMN root TEXT;")?;
+    }
+    if !has_column(c, "import_files", "content_sha256")? {
+        c.execute_batch("ALTER TABLE import_files ADD COLUMN content_sha256 TEXT;")?;
+    }
+    c.execute_batch(
+        "CREATE TABLE IF NOT EXISTS import_roots(
+           path TEXT NOT NULL, root TEXT NOT NULL, PRIMARY KEY(path, root));
+         CREATE INDEX IF NOT EXISTS idx_import_sha ON import_files(content_sha256);",
+    )?;
+    c.execute(
+        "INSERT INTO meta(key,value) VALUES('schema_version',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        [SCHEMA_VERSION.to_string()],
+    )?;
+    Ok(())
+}
+
 #[derive(Clone, Debug)]
 pub struct Db {
     pub path: PathBuf,
@@ -111,10 +139,7 @@ impl Db {
         }
         make_private_file(path)?;
         c.execute_batch(SCHEMA)?;
-        c.execute(
-            "INSERT INTO meta(key,value) VALUES('schema_version',?1) ON CONFLICT(key) DO NOTHING",
-            [SCHEMA_VERSION.to_string()],
-        )?;
+        migrate(&c)?;
         Ok(db)
     }
 

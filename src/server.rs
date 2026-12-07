@@ -453,41 +453,68 @@ async fn imports(State(s): State<AppState>) -> R<Value> {
 }
 
 /// Serve a locally downloaded attachment (DiscordChatExporter `--media`).
-/// Only paths recorded at import time and inside an imported export folder.
+///
+/// Only files inside a recorded import root (the folder the user passed to
+/// `import`, for imports that succeeded) are served. Both the file and the
+/// roots are canonicalized, so a symlink inside an export folder that points
+/// outside is refused. An attachment whose `url` is remote is treated as
+/// remote even if it carries a `localPath`. Only media types are served, as
+/// `inline` with `nosniff`.
 async fn media(State(s): State<AppState>, Path((rowid, idx)): Path<(i64, usize)>) -> Result<Response, ApiError> {
     let db = s.db.clone();
     let (bytes, mime) = blocking(move || {
         let c = db.conn()?;
         let att: Option<String> = c.query_row("SELECT attachments_json FROM messages WHERE rowid=?1", [rowid], |r| r.get(0))?;
         let v: Vec<Value> = att.and_then(|a| serde_json::from_str(&a).ok()).unwrap_or_default();
-        let p = v.get(idx).and_then(|a| a.get("localPath")).and_then(|p| p.as_str()).ok_or_else(|| anyhow::anyhow!("no local file"))?;
+        let a = v.get(idx).ok_or_else(|| anyhow::anyhow!("no local file"))?;
+        let url = a.get("url").and_then(|u| u.as_str()).unwrap_or("").trim().to_ascii_lowercase();
+        if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("//") {
+            anyhow::bail!("remote attachment");
+        }
+        let p = a.get("localPath").and_then(|p| p.as_str()).ok_or_else(|| anyhow::anyhow!("no local file"))?;
         let p = std::fs::canonicalize(p)?;
-        let roots: Vec<std::path::PathBuf> = c
-            .prepare("SELECT path FROM import_files")?
-            .query_map([], |r| r.get::<_, String>(0))?
-            .filter_map(|r| r.ok())
-            .filter_map(|f| std::path::Path::new(&f).parent().map(|d| d.to_path_buf()))
-            .collect();
-        if !roots.iter().any(|r| p.starts_with(r)) {
+        let roots = crate::import::media_roots(&c)?;
+        let inside = roots.iter().filter_map(|r| std::fs::canonicalize(r).ok()).any(|r| p.starts_with(&r));
+        if !inside {
             anyhow::bail!("path outside imported export folders");
         }
+        if !p.is_file() {
+            anyhow::bail!("not a file");
+        }
         let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-        let mime = match ext.as_str() {
-            "png" => "image/png",
-            "jpg" | "jpeg" => "image/jpeg",
-            "gif" => "image/gif",
-            "webp" => "image/webp",
-            "mp4" => "video/mp4",
-            "webm" => "video/webm",
-            "mp3" => "audio/mpeg",
-            "ogg" => "audio/ogg",
-            _ => "application/octet-stream",
-        };
+        let mime = media_mime(&ext).ok_or_else(|| anyhow::anyhow!("not a media file"))?;
         Ok((std::fs::read(&p)?, mime))
     })
     .await
     .map_err(|e| ApiError(StatusCode::NOT_FOUND, e.1))?;
-    Ok(([(header::CONTENT_TYPE, mime), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], bytes).into_response())
+    Ok((
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CONTENT_DISPOSITION, "inline"),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+fn media_mime(ext: &str) -> Option<&'static str> {
+    Some(match ext {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        "ogg" | "oga" => "audio/ogg",
+        "wav" => "audio/wav",
+        "flac" => "audio/flac",
+        "m4a" => "audio/mp4",
+        _ => return None,
+    })
 }
 
 pub async fn serve(cfg: Config) -> anyhow::Result<()> {

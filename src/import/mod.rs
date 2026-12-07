@@ -65,11 +65,22 @@ pub fn fingerprint(path: &Path) -> Result<String> {
     Ok(format!("{}:{}:{}", meta.len(), mtime, hex::encode(&h.finalize()[..12])))
 }
 
+/// One export file plus the folder the user passed to `import` that it came
+/// from (the "import root"). Media files are only served from inside a root.
+#[derive(Debug, Clone)]
+pub struct Input {
+    pub path: PathBuf,
+    pub root: PathBuf,
+}
+
 /// Expand directories into the .json/.csv files inside them (not recursing
 /// into `*_Files` media folders). Every path is canonicalized and must stay
 /// under the folder it was found in (or the file given), so a symlink cannot
 /// pull in something outside the export folder.
-pub fn collect_inputs(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
+///
+/// The import root is the canonical folder the user passed; for a file passed
+/// directly it is the file's canonical parent folder.
+pub fn collect_inputs(paths: &[PathBuf]) -> Result<Vec<Input>> {
     let mut out = vec![];
     for p in paths {
         let p = &std::fs::canonicalize(p).with_context(|| format!("opening {}", p.display()))?;
@@ -89,13 +100,14 @@ pub fn collect_inputs(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
                         if !real.starts_with(p) {
                             anyhow::bail!("{} points outside {} (symlink?); refusing", e.display(), p.display());
                         }
-                        out.push(real)
+                        out.push(Input { path: real, root: p.clone() })
                     }
                     _ => {}
                 }
             }
         } else {
-            out.push(p.clone());
+            let root = p.parent().map(Path::to_path_buf).unwrap_or_else(|| p.clone());
+            out.push(Input { path: p.clone(), root });
         }
     }
     Ok(out)
@@ -104,15 +116,17 @@ pub fn collect_inputs(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
 pub fn import_paths(db: &Db, paths: &[PathBuf], opts: &ImportOptions, mut progress: impl FnMut(&str, u64)) -> Result<Vec<FileReport>> {
     let files = collect_inputs(paths)?;
     let mut reports = vec![];
-    for f in files {
-        let r = import_file(db, &f, opts, &mut progress);
+    for Input { path: f, root } in files {
+        let r = import_file_rooted(db, &f, Some(&root), opts, &mut progress);
         match r {
             Ok(rep) => reports.push(rep),
             Err(e) => {
                 let msg = format!("{e:#}");
                 let c = db.conn()?;
+                // Only a file that never imported successfully becomes "error";
+                // a failed re-import keeps the previous successful state.
                 c.execute(
-                    "UPDATE import_files SET status='error', error=?2 WHERE path=?1",
+                    "UPDATE import_files SET status=CASE WHEN status='done' THEN 'done' ELSE 'error' END, error=?2 WHERE path=?1",
                     rusqlite::params![f.to_string_lossy(), msg],
                 )?;
                 reports.push(FileReport { path: f.to_string_lossy().into(), status: "error".into(), error: Some(msg), ..Default::default() });
@@ -122,8 +136,39 @@ pub fn import_paths(db: &Db, paths: &[PathBuf], opts: &ImportOptions, mut progre
     Ok(reports)
 }
 
+pub fn content_sha256(path: &Path) -> Result<String> {
+    let mut f = std::fs::File::open(path)?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(hex::encode(h.finalize()))
+}
+
+/// Media roots recorded for successful imports (canonical folders).
+pub fn media_roots(c: &rusqlite::Connection) -> Result<Vec<PathBuf>> {
+    let mut st = c.prepare(
+        "SELECT DISTINCT r.root FROM import_roots r JOIN import_files f ON f.path=r.path WHERE f.status='done'",
+    )?;
+    let v = st.query_map([], |r| r.get::<_, String>(0))?.filter_map(|r| r.ok()).map(PathBuf::from).collect();
+    Ok(v)
+}
+
 pub fn import_file(db: &Db, path: &Path, opts: &ImportOptions, progress: &mut dyn FnMut(&str, u64)) -> Result<FileReport> {
+    import_file_rooted(db, path, None, opts, progress)
+}
+
+pub fn import_file_rooted(db: &Db, path: &Path, root: Option<&Path>, opts: &ImportOptions, progress: &mut dyn FnMut(&str, u64)) -> Result<FileReport> {
     let abs = std::fs::canonicalize(path).with_context(|| format!("opening {}", path.display()))?;
+    let root = match root {
+        Some(r) => r.to_path_buf(),
+        None => abs.parent().map(Path::to_path_buf).unwrap_or_default(),
+    };
     let key = abs.to_string_lossy().to_string();
     let size = std::fs::metadata(&abs)?.len();
     if size > opts.max_file_bytes {
@@ -140,6 +185,7 @@ pub fn import_file(db: &Db, path: &Path, opts: &ImportOptions, progress: &mut dy
     if let Some((pfp, status, done)) = &prev {
         if !opts.force && pfp == &fp {
             if status == "done" {
+                record_root(&conn, &key, &root)?;
                 return Ok(FileReport { path: key, status: "unchanged".into(), messages: *done as u64, ..Default::default() });
             }
             resume_from = *done as u64;
@@ -160,9 +206,17 @@ pub fn import_file(db: &Db, path: &Path, opts: &ImportOptions, progress: &mut dy
     };
     let channel = w.channel_id.clone();
     w.finish()?;
+    record_root(&conn, &key, &root)?;
     conn.execute(
         "UPDATE import_files SET status='done', messages_done=?2, channel_id=?3, finished_at=?4 WHERE path=?1",
         rusqlite::params![key, n as i64, channel, now_ms()],
     )?;
     Ok(FileReport { path: key, status: "imported".into(), messages: n, skipped_resume: resume_from, error: None })
+}
+
+fn record_root(c: &rusqlite::Connection, path: &str, root: &Path) -> Result<()> {
+    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    c.execute("UPDATE import_files SET root=?2 WHERE path=?1", rusqlite::params![path, root.to_string_lossy()])?;
+    c.execute("INSERT OR IGNORE INTO import_roots(path, root) VALUES(?1, ?2)", rusqlite::params![path, root.to_string_lossy()])?;
+    Ok(())
 }
