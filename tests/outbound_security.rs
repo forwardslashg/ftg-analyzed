@@ -94,3 +94,41 @@ async fn cloud_redirect_does_not_leak_key() {
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     assert!(remote_log.lock().unwrap().is_empty());
 }
+
+#[test]
+fn loopback_check_parses_urls_and_rejects_userinfo() {
+    use discord_analyzer::config::is_loopback_url as lb;
+    for ok in ["http://127.0.0.1:11434", "http://localhost:6333/x", "http://[::1]:6333", "https://localhost", "http://127.0.0.2:1", "http://LOCALHOST:80"] {
+        assert!(lb(ok), "{ok}");
+    }
+    for bad in [
+        "http://localhost:80@172.30.0.2/",
+        "http://127.0.0.1:1@172.30.0.2",
+        "http://user:pw@localhost:11434",
+        "http://localhost@evil.example/",
+        "http://127.0.0.1.evil.com:80",
+        "http://localhost.evil.com/",
+        "ftp://localhost/",
+        "file:///etc/passwd",
+        "localhost:11434",
+        "",
+    ] {
+        assert!(!lb(bad), "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn health_does_not_contact_remote_ollama() {
+    let Some(ip) = non_loopback_ip() else { return };
+    let (remote, remote_log) = recorder(&format!("{ip}:0"), ok_json("{\"models\":[]}")).await;
+    let mut cfg = Config::default();
+    cfg.ollama.url = remote;
+    let ol = Ollama::from_config(&cfg);
+    assert!(ol.health().await.unwrap_err().to_string().contains("not on this machine"));
+    // userinfo trick in config
+    cfg.ollama.url = format!("http://localhost:80@{}/", ip);
+    let ol = Ollama::from_config(&cfg);
+    assert!(ol.health().await.is_err());
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(remote_log.lock().unwrap().is_empty());
+}

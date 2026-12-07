@@ -365,13 +365,22 @@ impl Config {
 }
 
 /// True when `url`'s host is 127.0.0.0/8, ::1 or localhost.
+/// True only for http(s) URLs whose host is loopback (localhost, 127.0.0.0/8,
+/// ::1). Parsed with the `url` crate, so tricks like userinfo
+/// (`http://localhost:80@172.30.0.2/`) are seen for what they are; any URL
+/// carrying a username or password is rejected outright.
 pub fn is_loopback_url(url: &str) -> bool {
-    let rest = url.split("://").nth(1).unwrap_or(url);
-    let hostport = rest.split('/').next().unwrap_or("");
-    let host = if let Some(h) = hostport.strip_prefix('[') {
-        h.split(']').next().unwrap_or("")
-    } else {
-        hostport.rsplit_once(':').map(|(h, _)| h).unwrap_or(hostport)
-    };
-    host == "localhost" || host == "::1" || host.parse::<std::net::Ipv4Addr>().map(|ip| ip.is_loopback()).unwrap_or(false)
+    let Ok(u) = url::Url::parse(url.trim()) else { return false };
+    if !matches!(u.scheme(), "http" | "https") {
+        return false;
+    }
+    if !u.username().is_empty() || u.password().is_some() {
+        return false;
+    }
+    match u.host() {
+        Some(url::Host::Domain(d)) => d.trim_end_matches('.').eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback() || ip.to_ipv4_mapped().map(|v| v.is_loopback()).unwrap_or(false),
+        None => false,
+    }
 }

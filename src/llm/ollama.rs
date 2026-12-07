@@ -102,6 +102,7 @@ impl Ollama {
     }
 
     pub async fn health(&self) -> Result<Vec<String>, LlmError> {
+        self.guard()?;
         let r = self
             .client
             .get(format!("{}/api/tags", self.url))
