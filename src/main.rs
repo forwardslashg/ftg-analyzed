@@ -42,6 +42,8 @@ enum Cmd {
     Serve,
     /// Print counts and job progress.
     Status,
+    /// Print the configured Ollama model tags, one per line (used by setup.sh).
+    Models,
     /// Delete one chat everywhere (SQLite, FTS, Qdrant, summaries).
     DeleteChat { channel_id: String },
     /// Time embeddings on a sample to estimate the full run.
@@ -145,6 +147,15 @@ async fn main() -> Result<()> {
             println!("summarized {n} periods; {:?}", discord_analyzer::summarizer::counts(&c)?);
         }
         Cmd::Serve => server::serve(cfg).await?,
+        Cmd::Models => {
+            let mut m = vec![cfg.ollama.chat_model.clone(), cfg.ollama.embed_model.clone(), cfg.summarizer_model()];
+            m.dedup();
+            m.sort();
+            m.dedup();
+            for x in m {
+                println!("{x}");
+            }
+        }
         Cmd::DeleteChat { channel_id } => {
             let db = Db::open(&cfg.db_path())?;
             let r = discord_analyzer::admin::delete_chat(&cfg, &db, &channel_id).await?;

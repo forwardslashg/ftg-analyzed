@@ -1,0 +1,232 @@
+# discord-analyzer
+
+A local analyzer for your own DiscordChatExporter (DCE) exports. You get a Discord-looking web UI with these parts:
+
+- **Browse** chats.
+- **Hybrid search:** keyword plus semantic search, merged with RRF.
+- **Ask** questions about your chats, with answers that cite the messages they used.
+- **Daily, weekly and monthly summaries**, written as Markdown files.
+- **Stats:** activity, heatmaps, authors, words, emojis, reply and response times, and AI-written narratives.
+
+Everything runs on your machine by default: Rust (axum) + SQLite FTS5 + Qdrant (native binary) + Ollama on your GPU.
+Cloud AI providers are **off by default**. You turn them on per chat, and you confirm each request.
+
+> Status: first working draft. See [What's done / stubbed](#whats-done--whats-stubbed).
+
+## Quick start (Arch / CachyOS)
+
+```bash
+git clone git@github.com:forwardslashg/discord-analyzer.git && cd discord-analyzer
+./setup.sh                          # idempotent: pacman deps, rustup, ollama-cuda + systemd env,
+                                    # Qdrant binary, secrets, config, models, release build
+./run.sh import ~/path/to/exports   # streaming + resumable; re-running only imports what changed
+./run.sh bench-embed                # times 5k messages and estimates the full embedding run
+./run.sh embed                      # builds the semantic index (Ctrl-C safe, resumes)
+./run.sh serve                      # http://127.0.0.1:8484
+```
+
+`setup.sh` options:
+- `--no-system` skips pacman, systemd and sudo.
+- `--no-models` skips `ollama pull`.
+
+**GPU check:** while embedding or summarizing, `ollama ps` must show `100% GPU`.
+If it shows a CPU/GPU split, the model doesn't fit in VRAM:
+- Close other GPU apps.
+- Stay on `qwen3.5:4b`.
+- Make sure the NVIDIA driver is recent. Newer cards such as Blackwell need a current driver and CUDA 12.8+.
+
+### run.sh commands
+
+| command | what it does |
+|---|---|
+| `serve` (default) | starts Qdrant if it isn't running, checks Ollama, serves the UI and API on 127.0.0.1:8484; the summarizer worker runs in the background |
+| `import <paths..> [--force]` | imports `.json` / `.csv` DCE files or folders (recursive) |
+| `embed [--rebuild]` | chunks new messages and embeds them into Qdrant (resumable; append-only) |
+| `summarize [--pause\|--resume\|--plan-only]` | runs the summarizer in the foreground, or toggles the persistent pause flag |
+| `status` | counts, embedding progress, summary job states |
+| `delete-chat <channel_id>` | removes a chat everywhere: Qdrant (both collections), SQLite, FTS, chunks, summaries and their files, jobs, import records and the cloud opt-in; then VACUUMs |
+| `bench-embed [--sample 5000]` | measures embedding throughput and projects the time for the full run |
+| `gen-fixture --out DIR [--set-scale N] [--size-mb N]` | writes **synthetic** DCE exports |
+| `mock-serve` | no GPU needed: runs a fake Ollama on :11435, embeds, then serves (for testing and demos) |
+| `qdrant` / `stop` | starts or stops the bundled Qdrant |
+
+## Architecture
+
+```
+DCE .json/.csv ──stream──▶ importer ──batched upserts──▶ SQLite (WAL)
+                                                         ├─ messages / authors / channels / guilds
+                                                         ├─ messages_fts (FTS5, external content, triggers)
+                                                         ├─ chunks (message + window chunks), import_files (resume)
+                                                         └─ summary_jobs / job_deps / worker_state
+chunks ──batched /api/embed──▶ Ollama (embeddinggemma-2) ──▶ Qdrant {prefix}_{model}_messages / _windows
+query ──▶ FTS5 BM25 ┐
+       ──▶ Qdrant windows ├─ RRF (k=60) + filters ──▶ /api/search, and RAG context for /api/ask
+       ──▶ Qdrant messages ┘
+summarizer worker (concurrency 1, delay, pause) ──▶ Ollama ──▶ data/summaries/<guild>/<channel>/{days,weeks,months}/*.md
+axum server (127.0.0.1 only) ──▶ /api/* + React/Vite SPA (frontend/dist)
+```
+
+- **Importer** (`src/import`)
+  - JSON is parsed with a `serde_json` streaming visitor. Each element of `messages[]` goes straight to a batched writer, so the whole file is never in memory.
+    - Measured on a 60 MB, 103k-message synthetic file: 5.5 s in a debug build, with RSS growth of about 39 MB.
+    - If the header comes *after* `messages[]`, a second pass handles it.
+  - CSV support covers DCE CSV. Guild, channel and id come from the DCE filename. Rows that duplicate a JSON-imported message are skipped.
+  - **Idempotent:** messages are upserted by id.
+  - **Resumable:** `import_files` stores a fingerprint (size + mtime + sha256 of the first and last 64 KB) and `messages_done`, which is committed with each batch. An interrupted import skips what it already wrote. An unchanged file is skipped entirely.
+  - **Limits:**
+    - content is capped at 64 KB per message
+    - arrays are capped at 200 per message
+    - files are capped at 8 GiB
+    - JSON depth is capped at 128
+    - paths are canonicalized and must stay under the import root (symlink escapes are rejected)
+- **Why SQLite FTS5 over tantivy**
+  - One file, no second store to keep in sync.
+  - Keyword index updates are transactional with the message upserts (triggers), so a crash can't leave them out of step.
+  - Filters (chat, author, date, attachments) are plain SQL joins.
+  - `delete-chat` is one transaction.
+  - BM25 ranking is built in. For ~700k short messages FTS5 is fast (milliseconds), so tantivy's extra speed and features don't pay for a second index. This can be revisited if fuzzy or typo-tolerant search becomes a must.
+- **Chunking** (`src/chunks.rs`)
+  - "message" points: one per non-system message.
+  - "window" points: sessions split at gaps longer than 30 min; up to 10 messages or 1,600 chars; 2 messages of overlap.
+  - Replies get a `↩ author: parent…` prefix (200 chars) so the context survives.
+  - Settings are hashed into `chunker_sig`. If you change them, `embed` asks you to run `--rebuild`.
+- **Qdrant** (`src/qdrant.rs`, over REST)
+  - Cosine distance; vectors on disk; int8 scalar quantization kept in RAM.
+  - Payload indexes are created *before* loading: kind, guild_id, channel_id, author_ids, is_bot, ts, ts_start, ts_end, has_attachments.
+  - Bulk mode: `indexing_threshold=0` while loading, then back to 10000, then wait for green.
+  - Sends an API key. Refuses non-loopback URLs unless `allow_remote = true`.
+  - The query embedding must come from the same model and dimension as the index, or search falls back to keyword-only with a warning.
+- **Search** (`src/search.rs`)
+  - RRF over three lists: semantic windows, semantic messages and FTS5.
+  - Keyword or message hits that fall inside a window also boost that window.
+  - Filters: chat, author, date range, has-attachment.
+  - Degrades to keyword-only if Ollama or Qdrant is down.
+- **RAG** (`src/rag.rs`): retrieves the top windows, numbers them `[1]…[n]`, and the answer links each `[n]` back to the messages (click to jump).
+- **Summarizer** (`src/summarizer.rs`)
+  - Jobs live in SQLite (`summary_jobs`, `job_deps`).
+  - Claim is an atomic `UPDATE … RETURNING`.
+  - Settings: concurrency 1, `delay_ms` between jobs, persistent pause/resume. It yields while embedding is running.
+  - Days are map-reduced when they're too big. Weeks roll up days; months roll up weeks.
+  - Each job stores an input signature, so new messages re-queue only that day plus its week and month.
+  - Jobs left `running` after a crash are re-queued on startup. Failures retry up to `max_attempts`.
+  - `.md` files are written atomically (temp file + rename).
+  - **Always local.**
+- **Stats** (`src/stats.rs`)
+  - activity per day, week or month
+  - hour × weekday heatmap (local timezone)
+  - top authors
+  - words (with a stopword list) and emojis (unicode + custom)
+  - reply pairs
+  - response times between different authors
+  - per-chat and per-person views via filters
+  - "Narrative" sends **only the aggregate numbers** to the LLM, never message text
+- **Frontend** (`frontend/`): React 19 + Vite + TS. Tabs: Chat, Search, Ask, Summaries, Stats, Settings.
+  - Markdown is rendered to React nodes; there is no `innerHTML`.
+  - Links are http(s) only and use `rel=noreferrer`.
+
+## Privacy: what leaves your machine, and when
+
+**By default: nothing.** Here is what keeps it that way:
+
+- Ollama and Qdrant URLs must be loopback (`127.0.0.1`, `localhost`, `::1`) unless you set `allow_remote = true` for that service.
+- The server only binds to loopback. It returns 421 for any Host header other than 127.0.0.1, localhost or ::1, which blocks DNS rebinding.
+- Writes need an `x-da-client` header and a same-origin `Origin`. CORS is never opened.
+- CSP is `default-src 'self'; img-src 'self' data:; connect-src 'self'`.
+- **Remote media is not loaded.** Avatars and attachments from `cdn.discordapp.com` would reveal your IP to Discord, so they're replaced with placeholders. Local files exported with `--media` are served from disk. Set `[media] load_remote = true` to opt in.
+- **Cloud AI** (OpenAI, Anthropic, Gemini, xAI, OpenRouter) is used only when **all** of these are true. One function, `privacy::gate`, checks them for every outbound AI call:
+  1. `[cloud] enabled = true` (the master switch, off by default)
+  2. that provider's key is present (env or `config.local.toml`)
+  3. the chat is opted in (Settings → per-chat toggle, stored in SQLite)
+  4. the request carries `confirm_cloud: true`. The UI shows a red "leaves your machine" confirmation every time, and replies carry a Local/Cloud badge.
+
+  Retrieval for a cloud request is restricted to opted-in chats, so a non-opted chat can never be mixed in. Summaries never use cloud. Tests assert zero outbound calls with the default config.
+- **Keys**
+  - Keys come from env vars (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `XAI_API_KEY`, `OPENROUTER_API_KEY`, `QDRANT_API_KEY`) or from git-ignored `config.local.toml`, which must be `chmod 600`. Keys in `config.toml` are rejected.
+  - Keys are held in a zeroize-on-drop `Secret` type whose Debug/Display print `[REDACTED]`.
+  - Error bodies and logs go through `redact()`, which masks known keys and common key patterns (`sk-…`, `xai-…`, `AIza…`, Bearer tokens).
+- **Data at rest**
+  - `data/` and its subfolders are `chmod 700`; the DB is `600`.
+  - `data/` and `config.local.toml` are git-ignored.
+  - `delete-chat` deletes a chat everywhere and VACUUMs.
+
+## Config
+
+Copy `config.example.toml` → `config.toml` (setup.sh does this). Secrets go in `config.local.toml`; see `config.local.example.toml`.
+
+Env overrides: `DA_OLLAMA_URL`, `DA_QDRANT_URL`, `DA_DATA_DIR`, `DA_BIND`.
+
+**Provisional model defaults** (from Beatrice's research; tune them):
+
+| role | default | alternate |
+|---|---|---|
+| chat / RAG / summaries | `qwen3.5:4b` (Q4_K_M), `think=false`, `num_ctx=16384` | `qwen3.5:9b` (tighter on 8 GB) |
+| embeddings | `embeddinggemma-2:270m` (Q8_0), 768 dims (Matryoshka → 512 possible), doc/query prefixes | `qwen3-embedding:0.6b` |
+
+- Ollama needs to be ≥ 0.40.4 for embeddinggemma-2.
+- `setup.sh` writes the systemd override:
+  `OLLAMA_HOST=127.0.0.1:11434 OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE=q8_0 OLLAMA_CONTEXT_LENGTH=16384 OLLAMA_NUM_PARALLEL=1 OLLAMA_MAX_LOADED_MODELS=2`
+- Changing the embed model or dims creates a *new* pair of collections, named by model and dims, so the old index isn't corrupted. Then run `./run.sh embed`.
+
+**Throughput:** for ~694k messages, Beatrice's estimate is **1–3 h [estimate]** on an 8 GB GPU. Measure yours with `./run.sh bench-embed`. It embeds a 5k sample and prints texts/s and the projected total. `[embed] batch_size` is 128; values from 64 to 256 are reasonable. Embedding commits progress per batch, so Ctrl-C and resume are safe.
+
+## Tests
+
+```bash
+cargo test                                   # Rust: importer, search, stats, summarizer, privacy, server, chunks
+DA_QDRANT_URL=http://127.0.0.1:6333 DA_QDRANT_KEY=$(cat data/secrets/qdrant.key) cargo test --test qdrant_it
+cd frontend && npm test                      # vitest
+```
+
+- All tests use **synthetic** fixtures (`tests/fixtures`, plus the `gen-fixture` generator). The large-file test generates a ~60 MB export at test time.
+- Ollama and the cloud providers are mocked by an in-process HTTP server (`src/mock_ollama.rs`); no real API calls are made.
+
+To stress the importer by hand:
+
+```bash
+scripts/gen-large-fixture.sh 60 /tmp/da-big
+/usr/bin/time -v ./run.sh import /tmp/da-big
+```
+
+## Troubleshooting
+
+- **`ollama ps` shows CPU or a split.** VRAM is full: close games or browsers using the GPU, use `qwen3.5:4b`, and keep `OLLAMA_NUM_PARALLEL=1`. Check `nvidia-smi` and the driver version.
+- **"Ollama is not answering".** Run `sudo systemctl status ollama` and `journalctl -u ollama -e`. Check that `curl 127.0.0.1:11434/api/version` answers.
+- **Model not found.** Run `ollama pull $(./target/release/discord-analyzer models)`, or update Ollama if it's older than 0.40.4.
+- **Qdrant 401.** The key in `data/secrets/qdrant.key` must match the one the running Qdrant was started with. Run `./run.sh stop && ./run.sh qdrant`.
+- **Qdrant binary fails with a GLIBC error.** setup.sh falls back to the static musl build automatically.
+- **Search says "keyword-only".** Ollama or Qdrant is down, or the embedding model changed. Run `./run.sh embed`.
+- **"chunker settings changed".** Run `./run.sh embed --rebuild`.
+- **Import shows errors.** Each failing file is reported and the others continue. Re-run after fixing. Use `--force` to re-import unchanged files.
+- **Summaries are slow.** That's on purpose: concurrency 1 plus `delay_ms`. Pause or resume from the Summaries tab or with `./run.sh summarize --pause` / `--resume`.
+- **421 Misdirected Request.** Open `http://127.0.0.1:8484`, not a LAN IP or hostname.
+
+## What's done / what's stubbed
+
+**Working:**
+- streaming JSON + CSV import (resumable, idempotent)
+- FTS5
+- chunking v2
+- batched, resumable embeddings into two Qdrant collections
+- hybrid RRF search with filters
+- RAG with citations
+- throttled, resumable summarizer with the day→week→month rollup and .md output
+- all the stats plus AI narratives
+- the privacy gate, key redaction and security middleware
+- delete-chat
+- the Discord-style UI
+- setup.sh / run.sh
+- mock Ollama
+
+**Not done or simplified (deviations from Beatrice's picks, on purpose for this draft):**
+- Qdrant is used over REST (`reqwest`), not `qdrant-client`, so no protoc or gRPC build is needed.
+- Keyword ranking is SQLite FTS5 BM25, not Qdrant's full-text/BM25 index.
+- Point ids are SQLite chunk ids, not snowflake or UUIDv5 ids, because CSV rows have no numeric ids.
+- `ts` is stored as integer ms.
+- Uses its own `Secret` type plus zeroize instead of the `secrecy` crate. **No OS keyring yet:** keys come from env or a chmod-600 file.
+- Uses serde_json streaming instead of `struson`.
+- No `ammonia`: the React renderer escapes everything and has tests.
+- No zip import yet: unzip first.
+- CSV date parsing for older DCE date formats is best-effort.
+- Summaries are not embedded into Qdrant yet. RAG cites messages only.
+- In append mode, windows don't overlap across the boundary between embed runs. `--rebuild` fixes that.
+- The cloud providers' request code is tested against mocks only; it hasn't been exercised against the real APIs.

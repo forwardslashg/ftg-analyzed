@@ -276,6 +276,9 @@ impl Config {
                     main.display()
                 );
             }
+            if v.get("qdrant").and_then(|c| c.get("api_key")).is_some() {
+                anyhow::bail!("{}: qdrant.api_key may only be set in config.local.toml or QDRANT_API_KEY", main.display());
+            }
             merge(&mut value, v);
         }
         let local = main.with_file_name("config.local.toml");
@@ -287,13 +290,12 @@ impl Config {
                 .map_err(|_| anyhow::anyhow!("could not parse {} (contents not shown, it may hold keys)", local.display()))?;
             merge(&mut value, v);
         }
-        if value.get("qdrant").and_then(|c| c.get("api_key")).is_some() && main.exists() {
-            let t = std::fs::read_to_string(&main).unwrap_or_default();
-            if t.contains("api_key") {
-                anyhow::bail!("{}: qdrant.api_key may only be set in config.local.toml or QDRANT_API_KEY", main.display());
-            }
-        }
-        let cfg: Config = value.try_into().context("invalid configuration")?;
+        let mut cfg: Config = value.try_into().context("invalid configuration")?;
+        // Env overrides (used by run.sh, e.g. mock mode).
+        if let Ok(v) = std::env::var("DA_OLLAMA_URL") { cfg.ollama.url = v; }
+        if let Ok(v) = std::env::var("DA_QDRANT_URL") { cfg.qdrant.url = v; }
+        if let Ok(v) = std::env::var("DA_DATA_DIR") { cfg.data_dir = v.into(); }
+        if let Ok(v) = std::env::var("DA_BIND") { cfg.server.bind = v; }
         Ok(cfg)
     }
 

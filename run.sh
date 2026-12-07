@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# ./run.sh [serve|import <paths..>|embed [--rebuild]|summarize [--pause|--resume|--plan-only]|status|
+#           delete-chat <channel_id>|bench-embed [--sample N]|gen-fixture ...|mock-serve|qdrant|stop]
+set -euo pipefail
+cd "$(dirname "$0")"
+BIN=./target/release/discord-analyzer
+[ -x "$BIN" ] || BIN=./target/debug/discord-analyzer
+[ -x "$BIN" ] || { echo "not built yet: run ./setup.sh (or cargo build --release)"; exit 1; }
+CMD="${1:-serve}"; shift || true
+
+if [ -s data/secrets/qdrant.key ]; then
+  QDRANT_API_KEY="$(cat data/secrets/qdrant.key)"
+  export QDRANT_API_KEY
+fi
+
+qdrant_up() { curl -fsS -o /dev/null -H "api-key: ${QDRANT_API_KEY:-}" http://127.0.0.1:6333/collections 2>/dev/null; }
+ensure_qdrant() {
+  qdrant_up && return 0
+  [ -x bin/qdrant ] || { echo "bin/qdrant missing: run ./setup.sh"; exit 1; }
+  echo "starting qdrant (127.0.0.1:6333)..."
+  QDRANT__SERVICE__API_KEY="${QDRANT_API_KEY:-}" QDRANT__TELEMETRY_DISABLED=true \
+    nohup bin/qdrant --config-path data/qdrant/config.yaml > data/qdrant/qdrant.log 2>&1 &
+  echo $! > data/qdrant/qdrant.pid
+  for _ in $(seq 1 40); do qdrant_up && return 0; sleep 0.5; done
+  echo "qdrant did not start; see data/qdrant/qdrant.log"; exit 1
+}
+ensure_ollama() {
+  local url="${DA_OLLAMA_URL:-http://127.0.0.1:11434}"
+  curl -fsS -o /dev/null "$url/api/tags" 2>/dev/null && return 0
+  echo "Ollama is not answering at $url. Start it: sudo systemctl start ollama"; exit 1
+}
+
+case "$CMD" in
+  serve) ensure_qdrant; ensure_ollama; exec "$BIN" serve "$@" ;;
+  import) [ $# -gt 0 ] || { echo "usage: ./run.sh import /path/to/exports [more paths] [--force]"; exit 1; }; exec "$BIN" import "$@" ;;
+  embed) ensure_qdrant; ensure_ollama; exec "$BIN" embed "$@" ;;
+  summarize) if [[ " $* " == *" --pause "* || " $* " == *" --resume "* || " $* " == *" --plan-only "* ]]; then exec "$BIN" summarize "$@"; fi
+             ensure_ollama; exec "$BIN" summarize "$@" ;;
+  bench-embed) ensure_ollama; exec "$BIN" bench-embed "$@" ;;
+  delete-chat) ensure_qdrant; exec "$BIN" delete-chat "$@" ;;
+  status|models|gen-fixture) exec "$BIN" "$CMD" "$@" ;;
+  mock-serve)
+    # No GPU needed: fake Ollama on :11435 (deterministic embeddings/answers).
+    "$BIN" mock-ollama --bind 127.0.0.1:11435 > data/mock-ollama.log 2>&1 &
+    MOCK=$!; trap 'kill $MOCK 2>/dev/null' EXIT
+    export DA_OLLAMA_URL=http://127.0.0.1:11435
+    sleep 0.5; ensure_qdrant
+    "$BIN" embed && "$BIN" serve "$@" ;;
+  qdrant) ensure_qdrant; echo "qdrant up" ;;
+  stop) [ -f data/qdrant/qdrant.pid ] && kill "$(cat data/qdrant/qdrant.pid)" 2>/dev/null && rm -f data/qdrant/qdrant.pid && echo "qdrant stopped" || echo "qdrant not started by run.sh" ;;
+  *) echo "unknown command $CMD"; sed -n '2,3p' "$0"; exit 1 ;;
+esac

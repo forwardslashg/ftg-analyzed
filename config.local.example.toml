@@ -1,0 +1,13 @@
+# Copy to config.local.toml and `chmod 600 config.local.toml`.
+# The app refuses to read this file if other users can.
+
+[cloud]
+enabled = false   # flip to true only if you want cloud AI available at all
+
+[cloud.keys]
+# Env vars win over these: OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, XAI_API_KEY, OPENROUTER_API_KEY
+# openai = "sk-..."
+# anthropic = "sk-ant-..."
+# gemini = "AIza..."
+# xai = "xai-..."
+# openrouter = "sk-or-..."

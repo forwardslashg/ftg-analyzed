@@ -1,0 +1,61 @@
+# discord-analyzer configuration. Copy to config.toml (setup.sh does this).
+# API keys NEVER go here: use env vars or config.local.toml (git-ignored, chmod 600).
+
+data_dir = "data"
+# Minutes east of UTC for day/week/month buckets. Unset = this machine's zone.
+# tz_offset_minutes = -360
+
+[server]
+bind = "127.0.0.1:8484"        # loopback only; the app refuses anything else
+frontend_dir = "frontend/dist"
+
+[ollama]
+url = "http://127.0.0.1:11434"
+# Beatrice's picks (Dec 2026). Alternates: "qwen3.5:9b" (tight on 8 GB), "qwen3-embedding:0.6b".
+chat_model = "qwen3.5:4b"
+embed_model = "embeddinggemma-2:270m"   # 768 dims; set embed_dimensions = 512 to save ~33% vector RAM
+# embed_dimensions = 512
+num_ctx = 16384
+think = false            # "think": false so qwen3.5 answers/summarizes directly
+keep_alive = "10m"
+temperature = 0.2
+allow_remote = false     # a non-loopback Ollama means chat text leaves the machine
+
+[qdrant]
+url = "http://127.0.0.1:6333"
+collection_prefix = "da"  # collections: da_<model>_messages and da_<model>_windows
+allow_remote = false
+# api_key: set by setup.sh in data/secrets/qdrant.key and passed as QDRANT_API_KEY
+
+[embedding]
+batch_size = 128          # 64-256 texts per /api/embed call
+window_gap_secs = 1800    # new session after 30 min quiet
+window_max_messages = 10
+window_max_chars = 1600   # ~400 tokens
+window_overlap = 2
+reply_parent_chars = 200
+max_text_chars = 6000     # we send truncate:false; texts are capped here instead
+doc_prefix = "title: none | text: "
+query_prefix = "task: search result | query: "
+batch_delay_ms = 0        # raise to leave the GPU breathing room
+
+[summarizer]
+autostart = true          # run inside `serve`
+concurrency = 1
+delay_ms = 3000           # pause between jobs
+max_input_chars = 20000   # bigger days are map-reduced
+max_attempts = 3
+yield_to_embedding = true # pause while embeddings run
+# model = "qwen3.5:9b"    # default: ollama.chat_model
+
+[media]
+load_remote = false       # true = load avatars/attachments from Discord's CDN (they see your IP)
+
+[cloud]
+enabled = false           # master switch; also needs per-chat opt-in + per-request confirm
+# Override provider settings here (no keys!):
+# [cloud.providers.openai]
+# kind = "openai"
+# base_url = "https://api.openai.com/v1"
+# model = "gpt-4o-mini"
+# api_key_env = "OPENAI_API_KEY"
