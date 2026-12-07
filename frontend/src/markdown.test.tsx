@@ -1,0 +1,39 @@
+import { render } from "@testing-library/react";
+import { describe, expect, it } from "vitest";
+import { Markdown } from "./markdown";
+import { MessageRow } from "./components/MessageList";
+import type { Message } from "./api";
+
+describe("untrusted content renders inert", () => {
+  it("escapes HTML and refuses javascript: links", () => {
+    const evil = '<img src=x onerror=alert(1)> <script>alert(1)</script> [x](javascript:alert(1)) <svg onload=alert(1)> \u202Eevil';
+    const { container } = render(<Markdown text={evil} />);
+    expect(container.querySelector("img")).toBeNull();
+    expect(container.querySelector("script")).toBeNull();
+    expect(container.querySelector("svg")).toBeNull();
+    for (const a of container.querySelectorAll("a")) expect(a.getAttribute("href")).toMatch(/^https?:/);
+    expect(container.textContent).toContain("<img src=x onerror=alert(1)>");
+  });
+  it("renders discord markdown", () => {
+    const { container } = render(<Markdown text={"**bold** `code` ||spoiler|| <:pog:1> https://example.com\n```rust\nfn x() {}\n```"} />);
+    expect(container.querySelector("strong")?.textContent).toBe("bold");
+    expect(container.querySelector("code.md-code")?.textContent).toBe("code");
+    expect(container.querySelector(".md-spoiler")).not.toBeNull();
+    expect(container.querySelector("a")?.getAttribute("rel")).toContain("noreferrer");
+    expect(container.querySelector("pre")?.getAttribute("data-lang")).toBe("rust");
+  });
+  it("does not load remote avatars/attachments by default and escapes names", () => {
+    const m: Message = {
+      rowid: 1, id: "1", channel_id: "c", channel_name: "c", guild_id: "g", ts: 0, is_pinned: false,
+      author: { id: "a", name: "<b>x</b>", avatar_url: "https://cdn.discordapp.com/a.png", is_bot: false },
+      content: "hi", attachments: [{ url: "https://cdn.discordapp.com/x.png", fileName: "x.png" }],
+      embeds: [{ title: "<i>t</i>", url: "javascript:alert(1)", description: "d", images: [{ url: "https://evil/x.png" }] }],
+      stickers: [], reactions: [{ emoji: { name: "<img>" }, count: 1 }], mentions: [], inline_emojis: [],
+    };
+    const { container } = render(<MessageRow m={m} grouped={false} loadRemote={false} />);
+    expect(container.querySelector("img")).toBeNull();
+    expect(container.querySelector("b")?.textContent).not.toBe("x");
+    expect(container.textContent).toContain("<b>x</b>");
+    expect(container.querySelector("a.embed-title")).toBeNull();
+  });
+});
