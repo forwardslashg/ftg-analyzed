@@ -36,10 +36,7 @@ impl Ollama {
             } else {
                 Some(format!("ollama.url {} is not on this machine; set ollama.allow_remote = true if you accept chat text leaving it", cfg.ollama.url))
             },
-            client: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(cfg.ollama.timeout_secs))
-                .build()
-                .unwrap(),
+            client: crate::llm::local_http_client(std::time::Duration::from_secs(cfg.ollama.timeout_secs)),
         }
     }
 

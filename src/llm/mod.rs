@@ -84,10 +84,24 @@ pub fn resolve_provider(cfg: &Config, which: Option<&str>) -> Result<Provider, L
         model: p.model.clone(),
         key,
         all_keys: cfg.all_keys(),
-        client: reqwest::Client::builder().timeout(std::time::Duration::from_secs(180)).build().unwrap(),
+        client: local_http_client(std::time::Duration::from_secs(180)),
     }))
 }
 
 pub fn redact_err(e: impl std::fmt::Display, keys: &[Secret]) -> LlmError {
     LlmError::Request(redact(&e.to_string(), keys))
+}
+
+/// HTTP client for every outbound call (Qdrant, Ollama, cloud providers).
+/// Redirects are never followed: reqwest strips `Authorization` on a
+/// cross-host redirect but not custom headers such as `api-key`,
+/// `x-api-key` or `x-goog-api-key`, so a redirect could carry a key (or
+/// request) to another host. Proxies from the environment are ignored too.
+pub fn local_http_client(timeout: std::time::Duration) -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .expect("http client")
 }

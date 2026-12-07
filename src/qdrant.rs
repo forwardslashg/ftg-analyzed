@@ -43,7 +43,7 @@ impl Qdrant {
             collection: collection.to_string(),
             key: None,
             blocked: None,
-            client: reqwest::Client::builder().timeout(std::time::Duration::from_secs(120)).build().unwrap(),
+            client: crate::llm::local_http_client(std::time::Duration::from_secs(120)),
         }
     }
 
