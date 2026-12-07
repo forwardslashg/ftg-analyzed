@@ -13,3 +13,5 @@
 .env.*
 qdrant-data/
 *.log
+.qdrant-initialized
+*.tsbuildinfo
