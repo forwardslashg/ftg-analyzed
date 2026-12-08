@@ -286,8 +286,9 @@ async fn summary_jobs_use_chicago_days_and_tz_change_warns_then_rebuilds() {
     let c = reqwest::Client::new();
     // Switching to UTC moves the 05:30Z message to Jan 2 → warn, change nothing.
     let r = c.post(format!("{srv}/api/settings")).header("x-da-client", "1").json(&json!({"timezone": "UTC"})).send().await.unwrap();
-    assert_eq!(r.status(), 400);
+    assert_eq!(r.status(), 409, "confirmation handshake is a conflict, not bad input");
     let e: Value = r.json().await.unwrap();
+    assert_eq!(e["code"], "needs_rebuild", "{e}");
     assert!(e["error"].as_str().unwrap().contains("rebuild summaries"), "{e}");
     assert_eq!(day_periods(&db), vec!["2024-01-01", "2024-01-02"]);
     let v: Value = c.get(format!("{srv}/api/settings")).send().await.unwrap().json().await.unwrap();
@@ -330,4 +331,30 @@ async fn tz_change_without_boundary_change_needs_no_rebuild() {
     let v: Value = r.json().await.unwrap();
     assert_eq!(st, 200, "{v}");
     assert_eq!(v["timezone"]["value"], "UTC-06:00");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn catalog_cache_write_is_atomic_private_and_does_not_follow_symlinks() {
+    use std::os::unix::fs::PermissionsExt;
+    let (base, _hits, _seen) = mock_featherless().await;
+    let (d, mut cfg, db) = setup();
+    cfg.cloud.enabled = true;
+    cfg.cloud.providers.get_mut("featherless").unwrap().base_url = base;
+    let cache = cfg.data_dir.join("cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    // A symlink planted at the cache path, pointing at a victim file.
+    let victim = d.path().join("victim.txt");
+    std::fs::write(&victim, "do not overwrite").unwrap();
+    let target = cache.join("models-featherless.json");
+    std::os::unix::fs::symlink(&victim, &target).unwrap();
+    let srv = spawn(cfg.clone(), db.clone()).await;
+    let r: Value = reqwest::Client::new().get(format!("{srv}/api/cloud/models?refresh=true")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(r["source"], "network", "{r}");
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "do not overwrite", "symlink target must not be written");
+    let meta = std::fs::symlink_metadata(&target).unwrap();
+    assert!(meta.file_type().is_file(), "cache path is now a regular file");
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    let leftovers: Vec<_> = std::fs::read_dir(&cache).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().ends_with(".tmp")).collect();
+    assert!(leftovers.is_empty(), "no temp files left");
 }

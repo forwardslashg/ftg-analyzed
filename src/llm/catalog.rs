@@ -46,15 +46,33 @@ pub fn read_cache(cfg: &Config, provider: &str) -> Option<Catalog> {
     serde_json::from_str(&s).ok()
 }
 
+/// Atomic, private write: a fresh temp file created with `create_new` (so an
+/// existing file or symlink at the temp name is never opened or followed) and
+/// mode 600 from the start, then renamed over the cache path (rename replaces
+/// a symlink at the destination instead of writing through it).
 fn write_cache(cfg: &Config, cat: &Catalog) {
+    use std::io::Write;
     let p = cache_path(cfg, &cat.provider);
-    if let Some(d) = p.parent() {
-        let _ = crate::db::make_private_dir(d);
+    let Some(dir) = p.parent() else { return };
+    let _ = crate::db::make_private_dir(dir);
+    let Ok(s) = serde_json::to_string(cat) else { return };
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let tmp = dir.join(format!(".models-{}-{}-{nonce}.tmp", std::process::id(), cat.provider.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
-    if let Ok(s) = serde_json::to_string(cat) {
-        if std::fs::write(&p, s).is_ok() {
-            let _ = crate::db::make_private_file(&p);
-        }
+    let Ok(mut f) = opts.open(&tmp) else { return };
+    if f.write_all(s.as_bytes()).and_then(|_| f.sync_all()).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return;
+    }
+    drop(f);
+    if std::fs::rename(&tmp, &p).is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 

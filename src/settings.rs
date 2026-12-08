@@ -178,6 +178,26 @@ pub fn view(cfg: &Config, c: &Connection) -> Result<Value> {
     }))
 }
 
+/// The timezone change needs an explicit "rebuild summaries" confirmation.
+/// Answered with HTTP 409 (a conflict with existing summaries), not 400, so
+/// clients can tell it apart from invalid input.
+#[derive(Debug)]
+pub struct NeedsRebuild {
+    pub target: String,
+    pub planned: String,
+    pub day_groups_changed: usize,
+}
+impl std::fmt::Display for NeedsRebuild {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Changing the timezone to {} would make the existing day/week/month summaries (planned in {}) use different day boundaries. Confirm \"rebuild summaries\" to re-plan them, or keep {}.",
+            self.target, self.planned, self.planned
+        )
+    }
+}
+impl std::error::Error for NeedsRebuild {}
+
 #[derive(Debug, Default, serde::Deserialize)]
 pub struct SettingsPatch {
     pub timezone: Option<String>,
@@ -233,10 +253,7 @@ pub fn apply(cfg: &Config, c: &mut Connection, p: &SettingsPatch) -> Result<Valu
         let has_jobs: i64 = c.query_row("SELECT COUNT(*) FROM summary_jobs", [], |r| r.get(0))?;
         let (days_changed, _) = if target.name() != planned { tz_diff(c, TzSpec::parse(&planned).unwrap_or_else(|| TzSpec::Named(chrono_tz::America::Chicago)), target)? } else { (0, 0) };
         if target.name() != planned && has_jobs > 0 && days_changed > 0 && !p.rebuild_summaries {
-            anyhow::bail!(
-                "Changing the timezone to {} would make the existing day/week/month summaries (planned in {planned}) use different day boundaries. Confirm \"rebuild summaries\" to re-plan them, or keep {planned}.",
-                target.name()
-            );
+            return Err(NeedsRebuild { target: target.name(), planned, day_groups_changed: days_changed }.into());
         }
         match t {
             Some(t) => crate::db::meta_set(c, crate::tz::META_KEY, &t.name())?,
