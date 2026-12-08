@@ -209,8 +209,15 @@ pub fn import_file_rooted(db: &Db, path: &Path, root: Option<&Path>, opts: &Impo
             .optional()?;
         if let Some((orig, done)) = dup {
             // Beatrice (round 2): a duplicate imported nothing, so its folder
-            // must not become a media root.
-            let status = if orig == key { "unchanged" } else { "duplicate" };
+            // must not become a media root. Re-importing the same path
+            // ("unchanged") still records that path's own root, so old
+            // databases without recorded roots recover their media.
+            let status = if orig == key {
+                record_root(&conn, &key, &root)?;
+                "unchanged"
+            } else {
+                "duplicate"
+            };
             return Ok(FileReport { path: key, status: status.into(), messages: done as u64, ..Default::default() });
         }
     }

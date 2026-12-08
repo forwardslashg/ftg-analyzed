@@ -286,3 +286,26 @@ async fn symlinked_directory_inside_root_pointing_outside_is_refused() {
     let r = reqwest::get(format!("{base}/api/media/{}/0", rowid_for(&db, "750"))).await.unwrap();
     assert_eq!(r.status(), 404);
 }
+
+/// Old databases without recorded roots: re-importing the same path
+/// ("unchanged") records that path's own root, so media works again.
+#[tokio::test]
+async fn unchanged_reimport_of_same_path_records_its_root() {
+    let (d, cfg, db) = setup();
+    let root = d.path().join("exports");
+    export(&root.join("a.json"), "760", json!([{"url": "a_files/pic.png", "fileName": "pic.png"}]));
+    std::fs::create_dir_all(root.join("a_files")).unwrap();
+    png(&root.join("a_files/pic.png"), b"inside");
+    import_paths(&db, std::slice::from_ref(&root));
+    let c = db.conn().unwrap();
+    c.execute("DELETE FROM import_roots", []).unwrap();
+    c.execute("UPDATE import_files SET root=NULL", []).unwrap();
+    drop(c);
+    let base = spawn(cfg, db.clone()).await;
+    let r = reqwest::get(format!("{base}/api/media/{}/0", rowid_for(&db, "760"))).await.unwrap();
+    assert_eq!(r.status(), 404, "no recorded root: fails closed");
+    let r = import_paths(&db, std::slice::from_ref(&root));
+    assert_eq!(r[0].status, "unchanged", "{r:?}");
+    let r = reqwest::get(format!("{base}/api/media/{}/0", rowid_for(&db, "760"))).await.unwrap();
+    assert_eq!(r.status(), 200, "same-path re-import records the root");
+}
