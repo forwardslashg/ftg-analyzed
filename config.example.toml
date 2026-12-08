@@ -2,7 +2,10 @@
 # API keys NEVER go here: use env vars or config.local.toml (git-ignored, chmod 600).
 
 data_dir = "data"
-# Minutes east of UTC for day/week/month buckets. Unset = this machine's zone.
+# Timezone for day/week/month boundaries in stats and summaries (IANA name,
+# daylight saving included). Default: America/Chicago. Can be changed in Settings.
+# timezone = "America/Chicago"
+# Legacy: fixed offset in minutes east of UTC, used only if `timezone` is unset.
 # tz_offset_minutes = -360
 
 [server]
@@ -13,8 +16,8 @@ frontend_dir = "frontend/dist"
 url = "http://127.0.0.1:11434"
 # Beatrice's picks (Dec 2026). Alternates: "qwen3.5:9b" (tight on 8 GB), "qwen3-embedding:0.6b".
 chat_model = "qwen3.5:4b"
-embed_model = "embeddinggemma-2:270m"   # 768 dims; set embed_dimensions = 512 to save ~33% vector RAM
-# embed_dimensions = 512
+embed_model = "embeddinggemma-2:270m"   # 768 dims (default); set embed_dimensions = 512 to save ~33% vector RAM
+embed_dimensions = 768                  # also switchable in Settings
 num_ctx = 16384
 think = false            # "think": false so qwen3.5 answers/summarizes directly
 keep_alive = "10m"
@@ -53,6 +56,7 @@ load_remote = false       # true = load avatars/attachments from Discord's CDN (
 
 [cloud]
 enabled = false           # master switch; also needs per-chat opt-in + per-request confirm
+default_provider = "featherless"   # Featherless AI (OpenAI-compatible, https://api.featherless.ai/v1); key: FEATHERLESS_API_KEY
 # Override provider settings here (no keys!):
 # [cloud.providers.openai]
 # kind = "openai"

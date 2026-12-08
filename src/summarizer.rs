@@ -11,7 +11,7 @@
 //! * Always local (Ollama). Background jobs never use cloud providers.
 
 use anyhow::Result;
-use chrono::{Datelike, NaiveDate, TimeZone};
+use chrono::{Datelike, NaiveDate};
 use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::config::Config;
+use crate::tz::TzSpec;
 use crate::db::{now_ms, Db};
 use crate::llm::ollama::Ollama;
 use crate::llm::ChatMsg;
@@ -57,10 +58,6 @@ fn h(s: &str) -> String {
     hex::encode(&Sha256::digest(s.as_bytes())[..8])
 }
 
-fn local_midnight_ms(d: NaiveDate, off: i64) -> i64 {
-    chrono::Utc.from_utc_datetime(&d.and_hms_opt(0, 0, 0).unwrap()).timestamp_millis() - off * 1000
-}
-
 fn upsert_job(c: &Connection, ch: &str, level: &str, period: &str, start: i64, end: i64, sig: &str) -> Result<i64> {
     Ok(c.query_row(
         "INSERT INTO summary_jobs(channel_id,level,period,period_start,period_end,status,input_sig,updated_at)
@@ -75,14 +72,32 @@ fn upsert_job(c: &Connection, ch: &str, level: &str, period: &str, start: i64, e
     )?)
 }
 
+/// `plan`, but refuses to mix day boundaries: if jobs exist that were planned
+/// in another timezone than the effective one (e.g. config.toml was edited),
+/// planning is skipped and a warning is logged until the user rebuilds the
+/// summaries in Settings (or `discord-analyzer summarize --rebuild-tz`).
+pub fn plan_checked(cfg: &Config, c: &mut Connection) -> Result<PlanReport> {
+    let tz = crate::tz::effective(cfg, c);
+    let planned = crate::settings::summaries_tz(cfg, c);
+    let jobs: i64 = c.query_row("SELECT COUNT(*) FROM summary_jobs", [], |r| r.get(0))?;
+    if jobs > 0 && planned != tz.name() {
+        tracing::warn!("summaries were planned in {planned} but the timezone is now {}; not planning new jobs. Rebuild summaries in Settings.", tz.name());
+        return Ok(PlanReport::default());
+    }
+    let r = plan(c, tz)?;
+    crate::settings::record_summaries_tz(c, tz)?;
+    Ok(r)
+}
+
 /// Create/refresh jobs for every chat. Cheap enough to run after each import.
-pub fn plan(c: &mut Connection, tz_off: i64) -> Result<PlanReport> {
+pub fn plan(c: &mut Connection, tz: TzSpec) -> Result<PlanReport> {
+    tz.register(c)?;
     let mut rep = PlanReport::default();
     let channels: Vec<String> = c.prepare("SELECT DISTINCT channel_id FROM messages")?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
     for ch in channels {
         let days: Vec<(String, i64, i64)> = c
             .prepare(&format!(
-                "SELECT date(ts/1000 + {tz_off}, 'unixepoch') d, COUNT(*), MAX(rowid) FROM messages WHERE channel_id=?1 GROUP BY d ORDER BY d"
+                "SELECT date(da_local(ts), 'unixepoch') d, COUNT(*), MAX(rowid) FROM messages WHERE channel_id=?1 GROUP BY d ORDER BY d"
             ))?
             .query_map([&ch], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<Result<_, _>>()?;
@@ -92,8 +107,9 @@ pub fn plan(c: &mut Connection, tz_off: i64) -> Result<PlanReport> {
         for (d, n, maxr) in &days {
             let Ok(date) = NaiveDate::parse_from_str(d, "%Y-%m-%d") else { continue };
             let sig = format!("{n}:{maxr}");
-            let start = local_midnight_ms(date, tz_off);
-            let id = upsert_job(&tx, &ch, "day", d, start, start + 86_400_000, &sig)?;
+            let start = tz.midnight_ms(date);
+            // DST-safe: the day ends at the next local midnight (23 or 25 h long on change days).
+            let id = upsert_job(&tx, &ch, "day", d, start, tz.midnight_ms(date + chrono::Duration::days(1)), &sig)?;
             rep.day_jobs += 1;
             let iw = date.iso_week();
             let wk = format!("{}-W{:02}", iw.year(), iw.week());
@@ -104,8 +120,8 @@ pub fn plan(c: &mut Connection, tz_off: i64) -> Result<PlanReport> {
         let mut months: BTreeMap<String, (NaiveDate, Vec<(i64, String)>)> = BTreeMap::new();
         for (wk, (monday, kids)) in &weeks {
             let sig = h(&kids.iter().map(|k| k.1.as_str()).collect::<Vec<_>>().join(","));
-            let start = local_midnight_ms(*monday, tz_off);
-            let id = upsert_job(&tx, &ch, "week", wk, start, start + 7 * 86_400_000, &sig)?;
+            let start = tz.midnight_ms(*monday);
+            let id = upsert_job(&tx, &ch, "week", wk, start, tz.midnight_ms(*monday + chrono::Duration::days(7)), &sig)?;
             rep.week_jobs += 1;
             tx.execute("DELETE FROM job_deps WHERE job_id=?1", [id])?;
             for (kid, _) in kids {
@@ -133,7 +149,7 @@ pub fn plan(c: &mut Connection, tz_off: i64) -> Result<PlanReport> {
                 NaiveDate::from_ymd_opt(first.year(), first.month() + 1, 1).unwrap()
             };
             let sig = h(&kids.iter().map(|k| k.1.as_str()).collect::<Vec<_>>().join(","));
-            let id = upsert_job(&tx, &ch, "month", mk, local_midnight_ms(*first, tz_off), local_midnight_ms(next, tz_off), &sig)?;
+            let id = upsert_job(&tx, &ch, "month", mk, tz.midnight_ms(*first), tz.midnight_ms(next), &sig)?;
             rep.month_jobs += 1;
             tx.execute("DELETE FROM job_deps WHERE job_id=?1", [id])?;
             for (kid, _) in kids {
@@ -209,21 +225,27 @@ impl Summarizer {
         Self { cfg, db, status: Default::default(), stop: Default::default(), embedding_active }
     }
 
-    fn ollama(&self) -> Ollama {
-        Ollama::from_config(&self.cfg)
+    /// Config with the user's Settings overrides (chat model, ...).
+    fn cfg_now(&self) -> Config {
+        match self.db.conn() {
+            Ok(c) => crate::settings::effective(&self.cfg, &c),
+            Err(_) => self.cfg.clone(),
+        }
     }
 
+
     async fn llm(&self, user: String) -> Result<String> {
-        let model = self.cfg.summarizer_model();
-        self.ollama()
+        let cfg = self.cfg_now();
+        let model = cfg.summarizer_model();
+        Ollama::from_config(&cfg)
             .chat(&[ChatMsg::system(SYSTEM), ChatMsg::user(user)], Some(&model))
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))
     }
 
     fn fmt_time(&self, ts: i64) -> String {
-        let off = self.cfg.tz_offset_secs();
-        chrono::DateTime::from_timestamp_millis(ts + off * 1000).map(|d| d.format("%H:%M").to_string()).unwrap_or_default()
+        let tz = crate::tz::effective_db(&self.cfg, &self.db);
+        chrono::DateTime::from_timestamp_millis(ts + tz.offset_at(ts) * 1000).map(|d| d.format("%H:%M").to_string()).unwrap_or_default()
     }
 
     async fn summarize_day(&self, job: &Job, chname: &str) -> Result<(String, usize)> {
@@ -334,7 +356,7 @@ impl Summarizer {
             "week" => self.summarize_rollup(job, &chname, "day").await?,
             _ => self.summarize_rollup(job, &chname, "week").await?,
         };
-        let model = self.cfg.summarizer_model();
+        let model = self.cfg_now().summarizer_model();
         let unit = if job.level == "day" { "messages" } else if job.level == "week" { "daily summaries" } else { "weekly summaries" };
         let md = format!(
             "# #{chname} — {} ({})\n\n_{guild} · {n} {unit} · model `{model}` · generated {}_\n\n{}\n",
@@ -381,7 +403,7 @@ impl Summarizer {
     /// crash left `running`, then plans jobs for new messages.
     pub fn startup(&self) -> Result<(usize, PlanReport)> {
         let n = recover(&self.db.conn()?)?;
-        let p = plan(&mut self.db.conn()?, self.cfg.tz_offset_secs())?;
+        let p = plan_checked(&self.cfg, &mut self.db.conn()?)?;
         Ok((n, p))
     }
 
@@ -411,7 +433,7 @@ impl Summarizer {
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(10)).await;
                 // Pick up newly imported messages.
-                plan(&mut self.db.conn()?, self.cfg.tz_offset_secs())?;
+                plan_checked(&self.cfg, &mut self.db.conn()?)?;
                 continue;
             };
             self.status.lock().unwrap().current = Some(format!("{} {} {}", job.channel_id, job.level, job.period));

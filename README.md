@@ -13,10 +13,78 @@ Cloud AI providers are **off by default**. You turn them on per chat, and you co
 
 > Status: first working draft. See [What's done / stubbed](#whats-done--whats-stubbed).
 
+## Install on your PC (CachyOS)
+
+The target repo is `https://github.com/forwardslashg/ftg-analyzed.git` (private). If you got the code as a git bundle instead, see [From a bundle](#from-a-bundle) below.
+
+```bash
+# 1. Get the code
+git clone https://github.com/forwardslashg/ftg-analyzed.git
+cd ftg-analyzed
+
+# 2. Install everything (idempotent: safe to re-run)
+./setup.sh            # pacman deps, rustup, ollama-cuda + systemd env, Qdrant binary,
+                      # secrets, config.toml, pulls qwen3.5:4b + embeddinggemma-2, release build + frontend
+
+# 3. Import your DiscordChatExporter exports (streaming, resumable, dedupes by content)
+./run.sh import /home/slash/Downloads/projectGoon/exports
+
+# 4. Build the semantic index (Ctrl-C safe, resumes)
+./run.sh bench-embed  # optional: estimates how long the full run takes
+./run.sh embed
+
+# 5. Start the app
+./run.sh serve        # open http://127.0.0.1:8484
+```
+
+Summaries are generated in the background by `serve` (throttled, resumable). `./run.sh status` shows progress.
+
+**Defaults** (all can be changed in **Settings** in the UI):
+
+| setting | default | alternative |
+|---|---|---|
+| local chat / RAG / summaries | `qwen3.5:4b` | `qwen3.5:9b` |
+| embedding dimensions | 768 (`embeddinggemma-2:270m`) | 512 / 256 / 128 / model native |
+| day / week / month boundaries | `America/Chicago` | any IANA timezone |
+| default cloud provider | Featherless AI | OpenAI, Anthropic, Gemini, xAI, OpenRouter |
+
+If you change the timezone in Settings and existing summaries were built with different day boundaries, Settings asks before rebuilding them (it removes the affected summaries and re-queues their jobs). From the command line: `./run.sh summarize --rebuild-tz`.
+
+### Featherless AI key (optional, cloud stays off)
+
+Cloud AI is **off by default**. To make Featherless available at all:
+
+1. Get a key at <https://featherless.ai/account/api-keys>.
+2. Put it in git-ignored `config.local.toml` (create it from `config.local.example.toml`):
+
+   ```toml
+   [cloud]
+   enabled = true
+
+   [cloud.keys]
+   featherless = "paste-your-key-here"
+   ```
+
+   ```bash
+   chmod 600 config.local.toml
+   ```
+
+   Or export `FEATHERLESS_API_KEY` in the shell that runs `./run.sh serve` (env wins over the file). Never put keys in `config.toml`; the app refuses to start if you do.
+3. In **Settings → Cloud AI provider & model**, pick the default cloud provider (Featherless) and a model. **Load model list from featherless** downloads the catalogue from `GET https://api.featherless.ai/v1/models` (all active models, paged) and caches it in `data/cache/` for a day. You can search it, or type any model id by hand. The list is only downloaded while `cloud.enabled = true`, because it is still a request to a cloud service (it sends no chat text).
+4. Allow cloud AI for a chat with the per-chat toggle, and confirm every request in the red "leaves your machine" dialog.
+
+### From a bundle
+
+```bash
+git clone discord-analyzer.bundle ftg-analyzed && cd ftg-analyzed
+git remote set-url origin https://github.com/forwardslashg/ftg-analyzed.git
+./setup.sh
+```
+
 ## Quick start (Arch / CachyOS)
 
 ```bash
-git clone git@github.com:forwardslashg/discord-analyzer.git && cd discord-analyzer
+git clone https://github.com/forwardslashg/ftg-analyzed.git && cd ftg-analyzed
 ./setup.sh                          # idempotent: pacman deps, rustup, ollama-cuda + systemd env,
                                     # Qdrant binary, secrets, config, models, release build
 ./run.sh import ~/path/to/exports   # streaming + resumable; re-running only imports what changed
@@ -42,7 +110,7 @@ If it shows a CPU/GPU split, the model doesn't fit in VRAM:
 | `serve` (default) | starts Qdrant if it isn't running, checks Ollama, serves the UI and API on 127.0.0.1:8484; the summarizer worker runs in the background |
 | `import <paths..> [--force]` | imports `.json` / `.csv` DCE files or folders (recursive) |
 | `embed [--rebuild]` | chunks new messages and embeds them into Qdrant (resumable; append-only) |
-| `summarize [--pause\|--resume\|--plan-only]` | runs the summarizer in the foreground, or toggles the persistent pause flag |
+| `summarize [--pause\|--resume\|--plan-only\|--rebuild-tz]` | runs the summarizer in the foreground, toggles the persistent pause flag, or re-plans summaries for the current timezone |
 | `status` | counts, embedding progress, summary job states |
 | `delete-chat <channel_id>` | removes a chat everywhere: Qdrant (both collections), SQLite, FTS, chunks, summaries and their files, jobs, import records and the cloud opt-in; then VACUUMs |
 | `bench-embed [--sample 5000]` | measures embedding throughput and projects the time for the full run |
@@ -62,12 +130,12 @@ chunks ──batched /api/embed──▶ Ollama (embeddinggemma-2) ──▶ Qdr
 query ──▶ FTS5 BM25 ┐
        ──▶ Qdrant windows ├─ RRF (k=60) + filters ──▶ /api/search, and RAG context for /api/ask
        ──▶ Qdrant messages ┘
-summarizer worker (concurrency 1, delay, pause) ──▶ Ollama ──▶ data/summaries/<guild>/<channel>/{days,weeks,months}/*.md
+summarizer worker (concurrency 1, delay, pause) ──▶ Ollama ──▶ data/summaries/<guild>/<channel>/{day,week,month}/*.md
 axum server (127.0.0.1 only) ──▶ /api/* + React/Vite SPA (frontend/dist)
 ```
 
 - **Importer** (`src/import`)
-  - JSON is parsed with a `serde_json` streaming visitor. Each element of `messages[]` goes straight to a batched writer, so the whole file is never in memory.
+  - JSON is parsed by a small streaming scanner (`src/import/scan.rs`). Each element of `messages[]` goes straight to a batched writer, so the whole file is never in memory, and a single message element over 8 MB is skipped while streaming instead of being buffered.
     - Measured on a 60 MB, 103k-message synthetic file: 5.5 s in a debug build, with RSS growth of about 39 MB.
     - If the header comes *after* `messages[]`, a second pass handles it.
   - CSV support covers DCE CSV. Guild, channel and id come from the DCE filename. Rows that duplicate a JSON-imported message are skipped.
@@ -133,7 +201,7 @@ axum server (127.0.0.1 only) ──▶ /api/* + React/Vite SPA (frontend/dist)
 - Writes need an `x-da-client` header and a same-origin `Origin`. CORS is never opened.
 - CSP is `default-src 'self'; img-src 'self' data:; connect-src 'self'`.
 - **Remote media is not loaded.** Avatars and attachments from `cdn.discordapp.com` would reveal your IP to Discord, so they're replaced with placeholders. Local files exported with `--media` are served from disk. Set `[media] load_remote = true` to opt in.
-- **Cloud AI** (OpenAI, Anthropic, Gemini, xAI, OpenRouter) is used only when **all** of these are true. One function, `privacy::gate`, checks them for every outbound AI call:
+- **Cloud AI** (Featherless AI, the default, plus OpenAI, Anthropic, Gemini, xAI, OpenRouter) is used only when **all** of these are true. One function, `privacy::gate`, checks them for every outbound AI call:
   1. `[cloud] enabled = true` (the master switch, off by default)
   2. that provider's key is present (env or `config.local.toml`)
   3. the chat is opted in (Settings → per-chat toggle, stored in SQLite)
@@ -141,7 +209,7 @@ axum server (127.0.0.1 only) ──▶ /api/* + React/Vite SPA (frontend/dist)
 
   Retrieval for a cloud request is restricted to opted-in chats, so a non-opted chat can never be mixed in. Summaries never use cloud. Tests assert zero outbound calls with the default config.
 - **Keys**
-  - Keys come from env vars (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `XAI_API_KEY`, `OPENROUTER_API_KEY`, `QDRANT_API_KEY`) or from git-ignored `config.local.toml`, which must be `chmod 600`. Keys in `config.toml` are rejected.
+  - Keys come from env vars (`FEATHERLESS_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `XAI_API_KEY`, `OPENROUTER_API_KEY`, `QDRANT_API_KEY`) or from git-ignored `config.local.toml`, which must be `chmod 600`. Keys in `config.toml` are rejected.
   - Keys are held in a zeroize-on-drop `Secret` type whose Debug/Display print `[REDACTED]`.
   - Error bodies and logs go through `redact()`, which masks known keys and common key patterns (`sk-…`, `xai-…`, `AIza…`, Bearer tokens).
 - **Data at rest**
@@ -149,13 +217,27 @@ axum server (127.0.0.1 only) ──▶ /api/* + React/Vite SPA (frontend/dist)
   - `data/` and `config.local.toml` are git-ignored.
   - `delete-chat` deletes a chat everywhere and VACUUMs.
 
+## Security hardening (review fixes)
+
+Fixed after the security review of commit `98439cf`. Each item has a regression test.
+
+- **M1 `/api/media`:** only serves files inside an import root that the user actually passed and that imported successfully. The root is recorded in SQLite (`import_files.root`, `import_roots`). Both the candidate and the root are canonicalized, so symlink escapes are refused. An export-supplied `localPath` is ignored; `localPath` is only derived from a safe relative, non-remote attachment url. A `localPath` whose url is remote (`http://`, `https://`, `//`) is treated as remote. Responses are limited to an image/audio/video type allowlist with `nosniff`.
+- **L1:** `Ollama::health()` applies the loopback guard.
+- **L2:** loopback checks parse the URL with the `url` crate, accept only http(s), reject URLs with a username or password (`http://localhost:80@host/`), and check the parsed host.
+- **L3:** delete-chat removes `*.md.tmp` files and emptied summary folders.
+- **L4:** the Vite dev server runs with `server.cors: false` and no longer strips `Origin`, and it forwards the browser's Host.
+- **L5:** each JSON message element is capped (8 MB) while streaming.
+- **L6:** every outbound HTTP client (Qdrant, Ollama, cloud providers, model catalog) uses `redirect(Policy::none())` and ignores environment proxies, so `api-key` / `x-api-key` / `x-goog-api-key` / Bearer headers can't be carried to another host.
+- **I1:** delete-chat clears the chat from every embedding model's Qdrant collections. **I2:** reply parents resolve only within the same channel. **I3:** the cloud confirmation for the stats narrative lists the author names and top words it will send. **I4:** summary folders are 700 and files 600. **I5:** static files can't escape `frontend/dist` through symlinks. **I6:** `run.sh` passes the Qdrant key to curl on stdin (`-H @-`), not on the command line. **I7:** the Host check is case-insensitive. **swap (d):** an `api_key` under `[cloud.providers.*]` in `config.toml` is refused.
+- Bad query strings and bodies (for example filter values) return JSON `{"error": "…"}` with a readable message instead of raw serde text; 413/415 are kept for oversized or non-JSON bodies.
+
 ## Config
 
 Copy `config.example.toml` → `config.toml` (setup.sh does this). Secrets go in `config.local.toml`; see `config.local.example.toml`.
 
 Env overrides: `DA_OLLAMA_URL`, `DA_QDRANT_URL`, `DA_DATA_DIR`, `DA_BIND`.
 
-**Provisional model defaults** (from Beatrice's research; tune them):
+**Model defaults** (decided by Slash, Dec 2026; switchable in Settings):
 
 | role | default | alternate |
 |---|---|---|

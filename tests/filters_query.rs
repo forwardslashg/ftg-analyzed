@@ -12,7 +12,7 @@ async fn spawn() -> (tempfile::TempDir, String, discord_analyzer::db::Db) {
     cfg.qdrant.url = "http://127.0.0.1:1".into();
     import_paths(&db, &[fixtures().join("tiny.json"), fixtures().join("set")]);
     let embed = EmbedHandle::default();
-    let st = server::AppState { cfg: Arc::new(cfg.clone()), db: db.clone(), summ: Summarizer::new(cfg, db.clone(), embed.active.clone()), embed };
+    let st = server::AppState { base: Arc::new(cfg.clone()), db: db.clone(), summ: Summarizer::new(cfg, db.clone(), embed.active.clone()), embed };
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(l, server::router(st)).await.unwrap() });

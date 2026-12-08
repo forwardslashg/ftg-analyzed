@@ -56,15 +56,15 @@ pub enum AskError {
     Sql(#[from] rusqlite::Error),
 }
 
-fn fmt_ts(ts: i64, off: i64) -> String {
-    chrono::DateTime::from_timestamp_millis(ts + off * 1000).map(|d| d.format("%Y-%m-%d %H:%M").to_string()).unwrap_or_default()
+fn fmt_ts(ts: i64, tz: crate::tz::TzSpec) -> String {
+    chrono::DateTime::from_timestamp_millis(ts + tz.offset_at(ts) * 1000).map(|d| d.format("%Y-%m-%d %H:%M").to_string()).unwrap_or_default()
 }
 
-fn render(msgs: &[MessageView], off: i64) -> String {
+fn render(msgs: &[MessageView], tz: crate::tz::TzSpec) -> String {
     msgs.iter()
         .map(|m| {
             let name = m.author.nickname.clone().unwrap_or(m.author.name.clone());
-            format!("[{}] {}: {}", fmt_ts(m.ts, off), name, m.content.replace('\n', " / "))
+            format!("[{}] {}: {}", fmt_ts(m.ts, tz), name, m.content.replace('\n', " / "))
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -76,7 +76,7 @@ pub async fn ask(cfg: &Config, db: &Db, req: AskRequest) -> Result<AskResponse, 
         let c = db.conn()?;
         gate(cfg, &c, req.provider.as_deref(), req.confirm_cloud, &mut filters)?
     };
-    let off = cfg.tz_offset_secs();
+    let tz = crate::tz::effective_db(cfg, db);
     let k = req.k.unwrap_or(10).clamp(1, 30);
     let sr = search(cfg, db, &SearchRequest { q: req.question.clone(), filters: filters.clone(), mode: None, limit: Some(k as i64) }).await?;
     let mut warnings = sr.warnings.clone();
@@ -147,13 +147,13 @@ pub async fn ask(cfg: &Config, db: &Db, req: AskRequest) -> Result<AskResponse, 
             let c = db.conn()?;
             channel_page(&c, &hit.anchor.channel_id, &PageQuery { around: Some(hit.anchor.rowid), limit: Some(7), ..Default::default() })?
         };
-        let text = render(&msgs, off);
+        let text = render(&msgs, tz);
         if used + text.len() > budget {
             break;
         }
         used += text.len();
         let n = sources.len() + 1;
-        blocks.push(format!("[{n}] #{} ({}):\n{}", hit.anchor.channel_name, fmt_ts(msgs.first().map(|m| m.ts).unwrap_or(hit.anchor.ts), off), text));
+        blocks.push(format!("[{n}] #{} ({}):\n{}", hit.anchor.channel_name, fmt_ts(msgs.first().map(|m| m.ts).unwrap_or(hit.anchor.ts), tz), text));
         sources.push(Source {
             n,
             kind: "messages".into(),

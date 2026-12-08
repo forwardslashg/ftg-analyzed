@@ -28,7 +28,7 @@ export type Health = {
   messages: number; channels: number;
   ollama: { ok: boolean; url: string; models: string[]; chat_model: string; embed_model: string; summarizer_model: string };
   qdrant: { ok: boolean; url: string; collections: string[] };
-  media: { load_remote: boolean }; tz_offset_secs: number;
+  media: { load_remote: boolean }; timezone?: { name: string; offset_secs_now: number };
 };
 export type CloudStatus = { enabled: boolean; providers: { name: string; model: string; base_url: string; key_configured: boolean }[]; opted_in_channels: string[] };
 
@@ -62,7 +62,7 @@ export const api = {
   context: (rowid: number) => req<{ channel_id: string; messages: Message[] }>("GET", `/api/messages/${rowid}`),
   authors: (channel?: string) => req<{ id: string; name: string; nickname?: string; messages: number }[]>("GET", `/api/authors${qs({ channel })}`),
   search: (q: string, f: Filters, mode: string) => req<SearchResponse>("GET", `/api/search${qs({ q, mode, ...f })}`),
-  stats: (f: Filters, bucket?: string) => req<Stats>("GET", `/api/stats${qs({ ...f, bucket, tz_offset_secs: -new Date().getTimezoneOffset() * 60 })}`),
+  stats: (f: Filters, bucket?: string) => req<Stats>("GET", `/api/stats${qs({ ...f, bucket })}`),
   narrative: (filters: Filters, provider: string, confirm_cloud: boolean) => req<{ narrative: string; provider: string; left_machine: boolean }>("POST", "/api/stats/narrative", { filters, provider, confirm_cloud }),
   ask: (question: string, filters: Filters, provider: string, confirm_cloud: boolean) => req<AskResponse>("POST", "/api/ask", { question, filters, provider, confirm_cloud }),
   summaries: (q: { channel?: string; level?: string; guild?: string }) => req<any[]>("GET", `/api/summaries${qs(q)}`),
@@ -76,10 +76,43 @@ export const api = {
   cloud: () => req<CloudStatus>("GET", "/api/cloud"),
   optIn: (ch: string, enabled: boolean) => req<any>("POST", `/api/cloud/optin/${encodeURIComponent(ch)}`, { enabled }),
   deleteChat: (ch: string) => req<any>("DELETE", `/api/channels/${encodeURIComponent(ch)}`),
+  settings: () => req<Settings>("GET", "/api/settings"),
+  saveSettings: (patch: SettingsPatch) => req<Settings>("POST", "/api/settings", patch),
+  cloudModels: (q: { provider?: string; q?: string; refresh?: boolean }) => req<CatalogResponse>("GET", `/api/cloud/models${qs(q)}`),
 };
+
+export type SettingsProvider = { name: string; kind: string; model: string; base_url: string; api_key_env: string; key_configured: boolean };
+export type Settings = {
+  timezone: { value: string; source: string; default: string };
+  summaries_timezone: string;
+  summaries_timezone_mismatch: boolean;
+  chat_model: { value: string; config: string; options: string[] };
+  embed: { model: string; dimensions: number | null; config_dimensions: number | null; tag: string };
+  cloud: { enabled: boolean; default_provider: string; providers: SettingsProvider[] };
+  timezone_change?: { rebuilt?: boolean; jobs_changed?: number; summaries_removed?: number; files_removed?: number } | null;
+};
+export type SettingsPatch = {
+  timezone?: string;
+  rebuild_summaries?: boolean;
+  chat_model?: string;
+  embed_dimensions?: string;
+  cloud_default_provider?: string;
+  cloud_models?: Record<string, string>;
+};
+export type CatalogModel = { id: string; name?: string | null; context_length?: number | null; model_class?: string | null; available_on_current_plan?: boolean | null };
+export type CatalogResponse = { provider: string; cloud_enabled: boolean; source: string; fetched_at: number | null; stale: boolean; total: number; models: CatalogModel[]; note?: string | null };
 
 export const displayName = (a: { name: string; nickname?: string | null }) => a.nickname || a.name;
 export const fmtDate = (ts: number) => new Date(ts).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
+const sameDay = (a: Date, b: Date) => a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+/** Discord style: "Today at 4:06 PM", "Yesterday at 4:06 PM", otherwise "12/31/2023 4:06 PM". */
+export const fmtDiscord = (ts: number, now: Date = new Date()) => {
+  const d = new Date(ts);
+  const y = new Date(now); y.setDate(now.getDate() - 1);
+  if (sameDay(d, now)) return `Today at ${fmtTime(ts)}`;
+  if (sameDay(d, y)) return `Yesterday at ${fmtTime(ts)}`;
+  return `${d.toLocaleDateString()} ${fmtTime(ts)}`;
+};
 export const fmtTime = (ts: number) => new Date(ts).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
 export const fmtFull = (ts: number) => new Date(ts).toLocaleString();
 export const dayStartMs = (iso: string) => (iso ? new Date(`${iso}T00:00:00`).getTime() : undefined);

@@ -25,9 +25,22 @@ use crate::rag::{ask, AskError, AskRequest};
 use crate::search::{search, SearchRequest};
 use crate::summarizer::{self, Summarizer};
 
+impl AppState {
+    /// Config with Settings overrides applied.
+    pub fn cfg(&self) -> Arc<Config> {
+        let e = match self.db.conn() {
+            Ok(c) => crate::settings::effective(&self.base, &c),
+            Err(_) => (*self.base).clone(),
+        };
+        Arc::new(e)
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
-    pub cfg: Arc<Config>,
+    /// Base config from config.toml / env. Handlers use `s.cfg()`, which adds
+    /// the Settings overrides stored in SQLite.
+    pub base: Arc<Config>,
     pub db: Db,
     pub embed: EmbedHandle,
     pub summ: Summarizer,
@@ -123,7 +136,7 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> anyhow::Result<T> + Sen
 }
 
 pub fn router(st: AppState) -> Router {
-    let dist = st.cfg.server.frontend_dir.clone();
+    let dist = st.cfg().server.frontend_dir.clone();
     let api = Router::new()
         .route("/health", get(health))
         .route("/guilds", get(guilds))
@@ -146,10 +159,12 @@ pub fn router(st: AppState) -> Router {
         .route("/cloud", get(cloud_status))
         .route("/cloud/optin/{channel}", post(cloud_optin))
         .route("/imports", get(imports))
-        .route("/media/{rowid}/{idx}", get(media));
+        .route("/media/{rowid}/{idx}", get(media))
+        .route("/settings", get(settings_get).post(settings_set))
+        .route("/cloud/models", get(cloud_models));
     let index = dist.join("index.html");
     let dist_for_guard = dist.clone();
-    let load_remote = st.cfg.media.load_remote;
+    let load_remote = st.cfg().media.load_remote;
     Router::new()
         .nest("/api", api)
         .fallback_service(ServeDir::new(&dist).not_found_service(ServeFile::new(index)))
@@ -253,12 +268,12 @@ pub async fn security(req: Request, next: Next, load_remote: bool, dist: std::pa
 }
 
 async fn delete_channel(State(s): State<AppState>, Path(id): Path<String>) -> R<Value> {
-    Ok(Json(json!(crate::admin::delete_chat(&s.cfg, &s.db, &id).await?)))
+    Ok(Json(json!(crate::admin::delete_chat(&s.cfg(), &s.db, &id).await?)))
 }
 
 async fn health(State(s): State<AppState>) -> R<Value> {
-    let ol = Ollama::from_config(&s.cfg);
-    let q = Qdrant::from_config(&s.cfg, "windows");
+    let ol = Ollama::from_config(&s.cfg());
+    let q = Qdrant::from_config(&s.cfg(), "windows");
     let (models, qok) = tokio::join!(ol.health(), q.healthy());
     let db = s.db.clone();
     let counts = blocking(move || {
@@ -268,14 +283,15 @@ async fn health(State(s): State<AppState>) -> R<Value> {
         Ok((m, ch))
     })
     .await?;
+    let htz = crate::tz::effective(&s.base, &s.db.conn()?);
     Ok(Json(json!({
         "messages": counts.0, "channels": counts.1,
-        "ollama": {"ok": models.is_ok(), "url": s.cfg.ollama.url, "models": models.unwrap_or_default(),
-                   "chat_model": s.cfg.ollama.chat_model, "embed_model": s.cfg.ollama.embed_model,
-                   "summarizer_model": s.cfg.summarizer_model()},
-        "qdrant": {"ok": qok, "url": s.cfg.qdrant.url, "collections": [s.cfg.collection("messages"), s.cfg.collection("windows")]},
-        "media": {"load_remote": s.cfg.media.load_remote},
-        "tz_offset_secs": s.cfg.tz_offset_secs(),
+        "ollama": {"ok": models.is_ok(), "url": s.cfg().ollama.url, "models": models.unwrap_or_default(),
+                   "chat_model": s.cfg().ollama.chat_model, "embed_model": s.cfg().ollama.embed_model,
+                   "summarizer_model": s.cfg().summarizer_model()},
+        "qdrant": {"ok": qok, "url": s.cfg().qdrant.url, "collections": [s.cfg().collection("messages"), s.cfg().collection("windows")]},
+        "media": {"load_remote": s.cfg().media.load_remote},
+        "timezone": {"name": htz.name(), "offset_secs_now": htz.offset_at(crate::db::now_ms())},
     })))
 }
 
@@ -361,7 +377,7 @@ async fn authors(State(s): State<AppState>, Qs(q): Qs<AuthorsQ>) -> R<Value> {
 }
 
 async fn search_h(State(s): State<AppState>, Qs(q): Qs<SearchRequest>) -> R<Value> {
-    Ok(Json(json!(search(&s.cfg, &s.db, &q).await?)))
+    Ok(Json(json!(search(&s.cfg(), &s.db, &q).await?)))
 }
 
 #[derive(Deserialize)]
@@ -370,12 +386,18 @@ struct StatsQ {
     f: Filters,
     bucket: Option<String>,
     #[serde(default, deserialize_with = "crate::db::lenient::opt_i64")]
+    /// Accepted for compatibility and ignored: the timezone is a setting.
+    #[allow(dead_code)]
     tz_offset_secs: Option<i64>,
 }
 async fn stats_h(State(s): State<AppState>, Qs(q): Qs<StatsQ>) -> R<Value> {
     let db = s.db.clone();
-    let off = q.tz_offset_secs.unwrap_or(s.cfg.tz_offset_secs());
-    Ok(Json(blocking(move || Ok(json!(crate::stats::compute(&db.conn()?, &q.f, off, q.bucket.as_deref())?))).await?))
+    let cfg = s.cfg().clone();
+    Ok(Json(blocking(move || {
+        let c = db.conn()?;
+        let tz = crate::tz::effective(&cfg, &c);
+        Ok(json!(crate::stats::compute(&c, &q.f, tz, q.bucket.as_deref())?))
+    }).await?))
 }
 
 #[derive(Deserialize)]
@@ -390,12 +412,16 @@ async fn narrative(State(s): State<AppState>, Js(r): Js<NarrativeReq>) -> R<Valu
     let mut f = r.filters.clone();
     let provider = {
         let c = s.db.conn()?;
-        privacy::gate(&s.cfg, &c, r.provider.as_deref(), r.confirm_cloud, &mut f)?
+        privacy::gate(&s.cfg(), &c, r.provider.as_deref(), r.confirm_cloud, &mut f)?
     };
     let db = s.db.clone();
-    let off = s.cfg.tz_offset_secs();
+    let cfg2 = s.cfg().clone();
     let f2 = f.clone();
-    let digest = blocking(move || Ok(crate::stats::digest(&crate::stats::compute(&db.conn()?, &f2, off, None)?))).await?;
+    let digest = blocking(move || {
+        let c = db.conn()?;
+        let tz = crate::tz::effective(&cfg2, &c);
+        Ok(crate::stats::digest(&crate::stats::compute(&c, &f2, tz, None)?))
+    }).await?;
     let text = provider
         .chat(&[
             ChatMsg::system("You are a data analyst. Write a short, friendly narrative (3-6 short paragraphs, Markdown) about these Discord chat statistics. Only use the numbers given; point out patterns, peaks and notable people."),
@@ -407,7 +433,7 @@ async fn narrative(State(s): State<AppState>, Js(r): Js<NarrativeReq>) -> R<Valu
 }
 
 async fn ask_h(State(s): State<AppState>, Js(r): Js<AskRequest>) -> R<Value> {
-    Ok(Json(json!(ask(&s.cfg, &s.db, r).await?)))
+    Ok(Json(json!(ask(&s.cfg(), &s.db, r).await?)))
 }
 
 #[derive(Deserialize)]
@@ -475,7 +501,7 @@ async fn sum_status(State(s): State<AppState>) -> R<Value> {
     let mut st = s.summ.status.lock().unwrap().clone();
     st.counts = counts.0;
     st.paused = counts.1;
-    Ok(Json(json!({"status": st, "delay_ms": s.cfg.summarizer.delay_ms, "concurrency": s.cfg.summarizer.concurrency, "model": s.cfg.summarizer_model(), "local_only": true})))
+    Ok(Json(json!({"status": st, "delay_ms": s.cfg().summarizer.delay_ms, "concurrency": s.cfg().summarizer.concurrency, "model": s.cfg().summarizer_model(), "local_only": true})))
 }
 async fn sum_pause(State(s): State<AppState>) -> R<Value> {
     summarizer::set_paused(&s.db.conn()?, true)?;
@@ -487,16 +513,20 @@ async fn sum_resume(State(s): State<AppState>) -> R<Value> {
 }
 async fn sum_plan(State(s): State<AppState>) -> R<Value> {
     let db = s.db.clone();
-    let off = s.cfg.tz_offset_secs();
-    Ok(Json(blocking(move || Ok(json!(summarizer::plan(&mut db.conn()?, off)?))).await?))
+    let cfg = s.cfg().clone();
+    Ok(Json(blocking(move || {
+        let mut c = db.conn()?;
+        let tz = crate::tz::effective(&cfg, &c);
+        Ok(json!(summarizer::plan(&mut c, tz)?))
+    }).await?))
 }
 
 async fn embed_status(State(s): State<AppState>) -> R<Value> {
     let st = s.embed.status.lock().unwrap().clone();
     let db = s.db.clone();
-    let model = s.cfg.embed_model_tag();
+    let model = s.cfg().embed_model_tag();
     let (t, d) = blocking(move || crate::embed::counts(&db, &model)).await?;
-    Ok(Json(json!({"running": s.embed.active.load(Ordering::SeqCst), "total_chunks": t, "embedded_chunks": d, "last_error": st.last_error, "model": s.cfg.embed_model_tag(), "collections": [s.cfg.collection("messages"), s.cfg.collection("windows")]})))
+    Ok(Json(json!({"running": s.embed.active.load(Ordering::SeqCst), "total_chunks": t, "embedded_chunks": d, "last_error": st.last_error, "model": s.cfg().embed_model_tag(), "collections": [s.cfg().collection("messages"), s.cfg().collection("windows")]})))
 }
 
 #[derive(Deserialize, Default)]
@@ -511,23 +541,102 @@ async fn embed_start(State(s): State<AppState>, body: Option<Json<EmbedStart>>) 
     let rebuild = body.map(|b| b.0.rebuild).unwrap_or(false);
     let st = s.clone();
     tokio::spawn(async move {
-        if let Err(e) = run_embedding(&st.cfg, &st.db, &st.embed, rebuild, None).await {
+        if let Err(e) = run_embedding(&st.cfg(), &st.db, &st.embed, rebuild, None).await {
             tracing::warn!("embedding failed: {e:#}");
         }
     });
     Ok(Json(json!({"started": true})))
 }
 
+async fn settings_get(State(s): State<AppState>) -> R<Value> {
+    let db = s.db.clone();
+    let base = s.base.clone();
+    Ok(Json(blocking(move || {
+        let c = db.conn()?;
+        crate::settings::view(&base, &c)
+    })
+    .await?))
+}
+
+async fn settings_set(State(s): State<AppState>, Js(p): Js<crate::settings::SettingsPatch>) -> R<Value> {
+    let db = s.db.clone();
+    let base = s.base.clone();
+    match tokio::task::spawn_blocking(move || {
+        let mut c = db.conn()?;
+        crate::settings::apply(&base, &mut c, &p)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("task failed: {e}"))?
+    {
+        Ok(v) => Ok(Json(v)),
+        Err(e) => Err(ApiError(StatusCode::BAD_REQUEST, format!("{e:#}"))),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct CatalogQ {
+    provider: Option<String>,
+    q: Option<String>,
+    /// Contact the provider now (otherwise serve the cached list).
+    #[serde(default, deserialize_with = "crate::db::lenient::opt_bool")]
+    refresh: Option<bool>,
+}
+
+/// Model catalog for a cloud provider. Listing models sends no chat text, but
+/// it is still a call to a cloud service, so it is refused while
+/// `cloud.enabled` is false; then only a cached list (if any) is returned.
+async fn cloud_models(State(s): State<AppState>, Qs(q): Qs<CatalogQ>) -> R<Value> {
+    let cfg = s.cfg();
+    let provider = q.provider.clone().unwrap_or_else(|| cfg.cloud.default_provider.clone());
+    if !cfg.cloud.providers.contains_key(&provider) {
+        return Err(ApiError(StatusCode::BAD_REQUEST, format!("Unknown cloud provider {provider:?}")));
+    }
+    let cached = crate::llm::catalog::read_cache(&cfg, &provider);
+    let refresh = q.refresh.unwrap_or(false);
+    let mut note = None;
+    let mut source = "cache";
+    let cat = if refresh {
+        if !cfg.cloud.enabled {
+            note = Some("Cloud AI is off, so the model list was not downloaded. Turn on cloud.enabled in config.local.toml to load it, or type a model id.".to_string());
+            cached
+        } else {
+            match crate::llm::catalog::fetch(&cfg, &provider).await {
+                Ok(c) => {
+                    source = "network";
+                    Some(c)
+                }
+                Err(e) => {
+                    note = Some(format!("Could not load the model list: {e}. You can type a model id instead."));
+                    cached
+                }
+            }
+        }
+    } else {
+        cached
+    };
+    let (models, fetched_at, stale) = match &cat {
+        Some(c) => {
+            let m: Vec<_> = crate::llm::catalog::search(c, q.q.as_deref().unwrap_or("")).into_iter().take(500).cloned().collect();
+            (m, Some(c.fetched_at), crate::llm::catalog::stale(c))
+        }
+        None => (vec![], None, false),
+    };
+    let total = cat.as_ref().map(|c| c.models.len()).unwrap_or(0);
+    Ok(Json(json!({
+        "provider": provider, "cloud_enabled": cfg.cloud.enabled, "source": if cat.is_some() { source } else { "none" },
+        "fetched_at": fetched_at, "stale": stale, "total": total, "models": models, "note": note,
+    })))
+}
+
 async fn cloud_status(State(s): State<AppState>) -> R<Value> {
-    let providers: Vec<Value> = s
-        .cfg
+    let providers: Vec<Value> = s.cfg()
         .cloud
         .providers
         .iter()
-        .map(|(n, p)| json!({"name": n, "model": p.model, "base_url": p.base_url, "key_configured": s.cfg.provider_key(n).is_some()}))
+        .map(|(n, p)| json!({"name": n, "model": p.model, "base_url": p.base_url, "key_configured": s.cfg().provider_key(n).is_some()}))
         .collect();
     let opted = privacy::opted_in(&s.db.conn()?)?;
-    Ok(Json(json!({"enabled": s.cfg.cloud.enabled, "providers": providers, "opted_in_channels": opted})))
+    Ok(Json(json!({"enabled": s.cfg().cloud.enabled, "providers": providers, "opted_in_channels": opted})))
 }
 
 #[derive(Deserialize)]
@@ -626,7 +735,7 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()> {
     let db = Db::open(&cfg.db_path())?;
     let embed = EmbedHandle::default();
     let summ = Summarizer::new(cfg.clone(), db.clone(), embed.active.clone());
-    let st = AppState { cfg: Arc::new(cfg.clone()), db, embed, summ: summ.clone() };
+    let st = AppState { base: Arc::new(cfg.clone()), db, embed, summ: summ.clone() };
     if cfg.summarizer.autostart {
         let (recovered, plan) = summ.startup()?;
         tracing::info!("summarizer: re-queued {recovered} interrupted jobs; plan {plan:?}");

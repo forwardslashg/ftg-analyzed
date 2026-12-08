@@ -14,5 +14,7 @@ pub mod qdrant;
 pub mod rag;
 pub mod search;
 pub mod server;
+pub mod settings;
 pub mod stats;
 pub mod summarizer;
+pub mod tz;

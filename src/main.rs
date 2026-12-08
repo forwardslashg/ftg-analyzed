@@ -37,6 +37,10 @@ enum Cmd {
         pause: bool,
         #[arg(long)]
         resume: bool,
+        /// Re-plan summary jobs (and drop summaries whose day boundaries
+        /// changed) for the current timezone setting.
+        #[arg(long)]
+        rebuild_tz: bool,
     },
     /// Start the web UI + API.
     Serve,
@@ -78,6 +82,15 @@ async fn main() -> Result<()> {
         .init();
     let cli = Cli::parse();
     let cfg = Config::load(cli.config.as_deref())?;
+    // Settings made in the UI (chat model, embedding dimensions, ...) also apply to the CLI.
+    let cfg = if cfg.db_path().exists() {
+        match Db::open(&cfg.db_path()).and_then(|d| d.conn()) {
+            Ok(c) => discord_analyzer::settings::effective(&cfg, &c),
+            Err(_) => cfg,
+        }
+    } else {
+        cfg
+    };
     match cli.cmd {
         Cmd::Import { paths, force } => {
             anyhow::ensure!(!paths.is_empty(), "give at least one file or folder");
@@ -97,7 +110,7 @@ async fn main() -> Result<()> {
             }
             println!("{} files, {total} messages, {errors} errors, {:.1}s", reports.len(), t.elapsed().as_secs_f64());
             let db = Db::open(&cfg.db_path())?;
-            let p = discord_analyzer::summarizer::plan(&mut db.conn()?, cfg.tz_offset_secs())?;
+            let p = discord_analyzer::summarizer::plan_checked(&cfg, &mut db.conn()?)?;
             println!("summary jobs planned: {} days, {} weeks, {} months", p.day_jobs, p.week_jobs, p.month_jobs);
             println!("next: ./run.sh embed   (semantic search), then ./run.sh serve");
             if errors > 0 {
@@ -120,9 +133,15 @@ async fn main() -> Result<()> {
             let s = r?;
             println!("done: {}/{} chunks embedded into {}", s.embedded_chunks, s.total_chunks, s.collection);
         }
-        Cmd::Summarize { plan_only, pause, resume } => {
+        Cmd::Summarize { plan_only, pause, resume, rebuild_tz } => {
             let db = Db::open(&cfg.db_path())?;
             let c = db.conn()?;
+            if rebuild_tz {
+                let tz = discord_analyzer::tz::effective(&cfg, &c);
+                let (j, sm, f) = discord_analyzer::settings::replan_summaries(&cfg, &mut db.conn()?, tz)?;
+                println!("re-planned summaries for {}: {j} jobs changed, {sm} summaries removed, {f} files removed", tz.name());
+                return Ok(());
+            }
             if pause || resume {
                 discord_analyzer::summarizer::set_paused(&c, pause)?;
                 println!("summarizer {}", if pause { "paused" } else { "resumed" });

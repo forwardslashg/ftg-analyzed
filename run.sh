@@ -37,15 +37,21 @@ case "$CMD" in
   serve) ensure_qdrant; ensure_ollama; exec "$BIN" serve "$@" ;;
   import) [ $# -gt 0 ] || { echo "usage: ./run.sh import /path/to/exports [more paths] [--force]"; exit 1; }; exec "$BIN" import "$@" ;;
   embed) ensure_qdrant; ensure_ollama; exec "$BIN" embed "$@" ;;
-  summarize) if [[ " $* " == *" --pause "* || " $* " == *" --resume "* || " $* " == *" --plan-only "* ]]; then exec "$BIN" summarize "$@"; fi
+  summarize) if [[ " $* " == *" --pause "* || " $* " == *" --resume "* || " $* " == *" --plan-only "* || " $* " == *" --rebuild-tz "* ]]; then exec "$BIN" summarize "$@"; fi
              ensure_ollama; exec "$BIN" summarize "$@" ;;
   bench-embed) ensure_ollama; exec "$BIN" bench-embed "$@" ;;
   delete-chat) ensure_qdrant; exec "$BIN" delete-chat "$@" ;;
   status|models|gen-fixture) exec "$BIN" "$CMD" "$@" ;;
   mock-serve)
     # No GPU needed: fake Ollama on :11435 (deterministic embeddings/answers).
-    "$BIN" mock-ollama --bind 127.0.0.1:11435 > data/mock-ollama.log 2>&1 &
-    MOCK=$!; trap 'kill $MOCK 2>/dev/null' EXIT
+    MOCK=""
+    if curl -fsS -o /dev/null http://127.0.0.1:11435/api/tags 2>/dev/null; then
+      echo "mock Ollama already running on 127.0.0.1:11435; reusing it"
+    else
+      "$BIN" mock-ollama --bind 127.0.0.1:11435 > data/mock-ollama.log 2>&1 &
+      MOCK=$!
+    fi
+    [ -n "$MOCK" ] && trap 'kill $MOCK 2>/dev/null' EXIT
     export DA_OLLAMA_URL=http://127.0.0.1:11435
     sleep 0.5; ensure_qdrant
     "$BIN" embed && "$BIN" serve "$@" ;;

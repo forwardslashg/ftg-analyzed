@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, type Channel, type CloudStatus, type Health } from "../api";
+import { ModelSettings } from "./ModelSettings";
 
 export function SettingsPanel({ health, cloud, channel, onChanged, onClose }: { health: Health | null; cloud: CloudStatus | null; channel?: Channel; onChanged: () => void; onClose: () => void }) {
   const [embed, setEmbed] = useState<any>(null);
@@ -19,8 +20,8 @@ export function SettingsPanel({ health, cloud, channel, onChanged, onClose }: { 
           <h4>Local services</h4>
           <div>Ollama {health?.ollama.ok ? "🟢" : "🔴"} <span className="muted">{health?.ollama.url}</span> · chat <code>{health?.ollama.chat_model}</code> · embed <code>{health?.ollama.embed_model}</code></div>
           <div>Qdrant {health?.qdrant.ok ? "🟢" : "🔴"} <span className="muted">{health?.qdrant.url}</span></div>
-          <div className="muted small">Models are set in config.toml (defaults are Beatrice's provisional picks).</div>
         </section>
+        <ModelSettings />
         <section>
           <h4>Embeddings (semantic search)</h4>
           <div>{embed ? `${embed.embedded_chunks}/${embed.total_chunks} points embedded · ${embed.model}` : "…"} {embed?.running && "· running"}</div>
@@ -34,7 +35,7 @@ export function SettingsPanel({ health, cloud, channel, onChanged, onClose }: { 
           {channel ? (
             <label className="optin">
               <input type="checkbox" checked={channel.cloud_opt_in} onChange={(e) => api.optIn(channel.id, e.target.checked).then(onChanged)} />
-              Allow cloud AI for <b>#{channel.name}</b>. Text from this chat may then be sent to a cloud provider <i>when you confirm a request</i>.
+              <span>Allow cloud AI for <b>#{channel.name}</b>. Text from this chat may then be sent to a cloud provider <i>when you confirm a request</i>.</span>
             </label>
           ) : <div className="muted">Open a chat to change its cloud opt-in.</div>}
         </section>

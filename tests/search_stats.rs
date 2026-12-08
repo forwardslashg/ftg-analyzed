@@ -1,5 +1,6 @@
 mod common;
 use common::*;
+use discord_analyzer::tz::TzSpec;
 use discord_analyzer::{db::Filters, search, stats};
 
 fn ts(s: &str) -> i64 {
@@ -61,7 +62,7 @@ fn stats_on_known_data() {
     let (_d, _cfg, db) = setup();
     import_paths(&db, &[fixtures().join("tiny.json")]);
     let c = db.conn().unwrap();
-    let s = stats::compute(&c, &Filters::default(), 0, Some("day")).unwrap();
+    let s = stats::compute(&c, &Filters::default(), TzSpec::Fixed(0), Some("day")).unwrap();
     assert_eq!(s.totals.messages, 10);
     assert_eq!(s.totals.authors, 2);
     assert_eq!(s.totals.attachments, 1);
@@ -73,7 +74,7 @@ fn stats_on_known_data() {
     assert_eq!(s.heatmap.iter().flatten().sum::<i64>(), 10);
     assert_eq!(s.heatmap[1][10], 3);
     // Offset shifts buckets: +2h moves them to 12:00.
-    let s2 = stats::compute(&c, &Filters::default(), 7200, Some("day")).unwrap();
+    let s2 = stats::compute(&c, &Filters::default(), TzSpec::Fixed(7200), Some("day")).unwrap();
     assert_eq!(s2.heatmap[1][12], 3);
     assert_eq!(s.top_authors[0].name, "Alice");
     assert_eq!(s.top_authors[0].messages, 6);
@@ -100,12 +101,12 @@ fn per_person_and_per_chat_views() {
     let (_d, _cfg, db) = setup();
     import_paths(&db, &[fixtures().join("tiny.json"), fixtures().join("set")]);
     let c = db.conn().unwrap();
-    let bob = stats::compute(&c, &Filters { channel: Some("500".into()), author: Some("2".into()), ..Default::default() }, 0, None).unwrap();
+    let bob = stats::compute(&c, &Filters { channel: Some("500".into()), author: Some("2".into()), ..Default::default() }, TzSpec::Fixed(0), None).unwrap();
     assert_eq!(bob.totals.messages, 4);
     assert_eq!(bob.top_authors.len(), 1);
     // Bob's responses still measure against Alice's preceding messages.
     assert!(bob.response_times.buckets.iter().map(|b| b.count).sum::<i64>() >= 3);
-    let general = stats::compute(&c, &Filters { channel: Some("910000000000000001".into()), ..Default::default() }, 0, None).unwrap();
+    let general = stats::compute(&c, &Filters { channel: Some("910000000000000001".into()), ..Default::default() }, TzSpec::Fixed(0), None).unwrap();
     assert_eq!(general.totals.messages, 300);
     assert_eq!(general.top_channels.len(), 1);
     let digest = stats::digest(&general);

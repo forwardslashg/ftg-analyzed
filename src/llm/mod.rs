@@ -1,5 +1,6 @@
 //! LLM providers: local Ollama plus opt-in cloud providers behind one enum.
 
+pub mod catalog;
 pub mod cloud;
 pub mod ollama;
 pub mod secret;
@@ -69,9 +70,19 @@ pub fn resolve_provider(cfg: &Config, which: Option<&str>) -> Result<Provider, L
     if which == "local" || which.is_empty() {
         return Ok(Provider::Ollama(ollama::Ollama::from_config(cfg)));
     }
+    // "cloud" = the default cloud provider (Featherless AI).
+    let bare_cloud;
+    let which = if which == "cloud" {
+        bare_cloud = format!("cloud:{}", cfg.cloud.default_provider);
+        bare_cloud.as_str()
+    } else {
+        which
+    };
     let Some(name) = which.strip_prefix("cloud:") else {
         return Err(LlmError::UnknownProvider(which.to_string()));
     };
+    // "cloud" or "cloud:" = the default cloud provider (Featherless AI).
+    let name = if name.is_empty() { cfg.cloud.default_provider.as_str() } else { name };
     if !cfg.cloud.enabled {
         return Err(LlmError::CloudDisabled);
     }

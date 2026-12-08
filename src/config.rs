@@ -20,8 +20,11 @@ pub struct Config {
     pub summarizer: SummarizerCfg,
     pub cloud: CloudCfg,
     pub media: MediaCfg,
-    /// Offset (minutes east of UTC) used for day buckets, heatmaps and
-    /// day/week/month summaries. `None` = the machine's local offset.
+    /// IANA timezone for day buckets, heatmaps and day/week/month summaries
+    /// (default "America/Chicago"; can be changed in Settings).
+    pub timezone: Option<String>,
+    /// Legacy fixed offset (minutes east of UTC). Used only if `timezone` is
+    /// unset and there is no Settings override.
     pub tz_offset_minutes: Option<i32>,
 }
 
@@ -42,6 +45,9 @@ pub struct QdrantCfg {
     /// API key for Qdrant (`QDRANT__SERVICE__API_KEY`). Env QDRANT_API_KEY wins.
     pub api_key: Option<Secret>,
     pub allow_remote: bool,
+    /// Tests only: ignore the QDRANT_API_KEY environment variable.
+    #[serde(skip)]
+    pub ignore_env_api_key: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -108,6 +114,11 @@ pub struct CloudCfg {
     /// Master switch. OFF by default. Even when on, every chat must be opted
     /// in individually and every request must carry an explicit confirmation.
     pub enabled: bool,
+    /// Provider used when the UI/API does not name one. Featherless AI by
+    /// default (Slash's choice). Selecting it changes nothing about privacy:
+    /// the gate still needs `enabled`, a key, a per-chat opt-in and a confirm
+    /// on every request.
+    pub default_provider: String,
     pub providers: BTreeMap<String, ProviderCfg>,
     /// Only honoured from config.local.toml (git-ignored).
     #[serde(skip_serializing)]
@@ -142,6 +153,7 @@ impl Default for Config {
             summarizer: SummarizerCfg::default(),
             cloud: CloudCfg::default(),
             media: MediaCfg::default(),
+            timezone: None,
             tz_offset_minutes: None,
         }
     }
@@ -153,7 +165,7 @@ impl Default for ServerCfg {
 }
 impl Default for QdrantCfg {
     fn default() -> Self {
-        Self { url: "http://127.0.0.1:6333".into(), collection_prefix: "da".into(), api_key: None, allow_remote: false }
+        Self { url: "http://127.0.0.1:6333".into(), collection_prefix: "da".into(), api_key: None, allow_remote: false, ignore_env_api_key: false }
     }
 }
 impl Default for OllamaCfg {
@@ -163,7 +175,7 @@ impl Default for OllamaCfg {
             // Beatrice's picks (Dec 2026). Alternates: qwen3.5:9b / qwen3-embedding:0.6b.
             chat_model: "qwen3.5:4b".into(),
             embed_model: "embeddinggemma-2:270m".into(),
-            embed_dimensions: None,
+            embed_dimensions: Some(768),
             num_ctx: 16384,
             think: false,
             allow_remote: false,
@@ -212,12 +224,15 @@ impl Default for CloudCfg {
             model: model.into(),
             api_key_env: env.into(),
         };
+        // Featherless AI: OpenAI-compatible (docs: featherless.ai/docs/api-reference).
+        // The model is a placeholder; pick any model in Settings (catalog from /v1/models).
+        providers.insert("featherless".into(), p("openai", "https://api.featherless.ai/v1", "Qwen/Qwen3-8B", "FEATHERLESS_API_KEY"));
         providers.insert("openai".into(), p("openai", "https://api.openai.com/v1", "gpt-4o-mini", "OPENAI_API_KEY"));
         providers.insert("anthropic".into(), p("anthropic", "https://api.anthropic.com/v1", "claude-3-5-haiku-latest", "ANTHROPIC_API_KEY"));
         providers.insert("gemini".into(), p("gemini", "https://generativelanguage.googleapis.com/v1beta", "gemini-2.0-flash", "GEMINI_API_KEY"));
         providers.insert("xai".into(), p("openai", "https://api.x.ai/v1", "grok-3-mini", "XAI_API_KEY"));
         providers.insert("openrouter".into(), p("openai", "https://openrouter.ai/api/v1", "openai/gpt-4o-mini", "OPENROUTER_API_KEY"));
-        Self { enabled: false, providers, keys: BTreeMap::new() }
+        Self { enabled: false, default_provider: "featherless".into(), providers, keys: BTreeMap::new() }
     }
 }
 impl Default for ProviderCfg {
@@ -315,12 +330,6 @@ impl Config {
     pub fn summaries_dir(&self) -> PathBuf {
         self.data_dir.join("summaries")
     }
-    pub fn tz_offset_secs(&self) -> i64 {
-        match self.tz_offset_minutes {
-            Some(m) => m as i64 * 60,
-            None => chrono::Local::now().offset().local_minus_utc() as i64,
-        }
-    }
     pub fn summarizer_model(&self) -> String {
         self.summarizer.model.clone().unwrap_or_else(|| self.ollama.chat_model.clone())
     }
@@ -347,9 +356,11 @@ impl Config {
         }
     }
     pub fn qdrant_key(&self) -> Option<Secret> {
-        if let Ok(v) = std::env::var("QDRANT_API_KEY") {
-            if !v.trim().is_empty() {
-                return Some(Secret::new(v.trim().to_string()));
+        if !self.qdrant.ignore_env_api_key {
+            if let Ok(v) = std::env::var("QDRANT_API_KEY") {
+                if !v.trim().is_empty() {
+                    return Some(Secret::new(v.trim().to_string()));
+                }
             }
         }
         self.qdrant.api_key.clone()

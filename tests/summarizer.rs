@@ -1,5 +1,6 @@
 mod common;
 use common::*;
+use discord_analyzer::tz::TzSpec;
 use discord_analyzer::{mock_ollama, summarizer::{self, Summarizer}};
 use std::sync::atomic::Ordering;
 
@@ -14,7 +15,7 @@ async fn with_mock() -> (tempfile::TempDir, discord_analyzer::config::Config, di
 async fn plans_day_week_month_with_dependencies() {
     let (_d, cfg, db, _c) = with_mock().await;
     import_paths(&db, &[fixtures().join("tiny.json")]);
-    let p = summarizer::plan(&mut db.conn().unwrap(), 0).unwrap();
+    let p = summarizer::plan(&mut db.conn().unwrap(), TzSpec::Fixed(0)).unwrap();
     // Days: 03-04, 03-05, 03-11, 04-01. ISO weeks: W10, W11, W14. Months: 03, 04.
     assert_eq!((p.day_jobs, p.week_jobs, p.month_jobs), (4, 3, 2));
     let c = db.conn().unwrap();

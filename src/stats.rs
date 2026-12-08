@@ -83,8 +83,8 @@ pub struct Stats {
 
 const STOPWORDS: &str = "the a an and or but if then so to of in on at for with from by is are was were be been being it its it's this that these those i you he she we they me him her us them my your his our their im i'm you're dont don't do does did not no yes just like can could would should will what when where who why how there here all any some about as up out get got have has had really also too very much more one two lol lmao yeah oh ok okay gonna wanna thats that's its u ur";
 
-pub fn bucket_expr(bucket: &str, off: i64) -> String {
-    let t = format!("(m.ts/1000 + {off})");
+pub fn bucket_expr(bucket: &str) -> String {
+    let t = "da_local(m.ts)".to_string();
     match bucket {
         "month" => format!("strftime('%Y-%m', {t}, 'unixepoch')"),
         "week" => format!("date({t}, 'unixepoch', 'weekday 0', '-6 days')"),
@@ -104,16 +104,16 @@ fn auto_bucket(c: &Connection, f: &Filters) -> Result<String> {
     Ok(if days > 730 { "month" } else if days > 120 { "week" } else { "day" }.to_string())
 }
 
-pub fn compute(c: &Connection, f: &Filters, tz_offset_secs: i64, bucket: Option<&str>) -> Result<Stats> {
+pub fn compute(c: &Connection, f: &Filters, tz: crate::tz::TzSpec, bucket: Option<&str>) -> Result<Stats> {
+    tz.register(c)?;
     let (w, p) = f.sql();
     let pp = || rusqlite::params_from_iter(p.clone());
-    let off = tz_offset_secs;
     let mut s = Stats::default();
 
     s.totals = c.query_row(
         &format!(
             "SELECT COUNT(*), COUNT(DISTINCT m.author_id), COUNT(DISTINCT m.channel_id), SUM(m.has_attachment),
-                    MIN(m.ts), MAX(m.ts), AVG(LENGTH(m.content)), COUNT(DISTINCT date(m.ts/1000 + {off}, 'unixepoch'))
+                    MIN(m.ts), MAX(m.ts), AVG(LENGTH(m.content)), COUNT(DISTINCT date(da_local(m.ts), 'unixepoch'))
              FROM messages m WHERE {w}"
         ),
         pp(),
@@ -135,7 +135,7 @@ pub fn compute(c: &Connection, f: &Filters, tz_offset_secs: i64, bucket: Option<
         Some(b) if ["day", "week", "month", "hour"].contains(&b) => b.to_string(),
         _ => auto_bucket(c, f)?,
     };
-    let be = bucket_expr(&bucket, off);
+    let be = bucket_expr(&bucket);
     s.activity = c
         .prepare(&format!("SELECT {be} AS b, COUNT(*) FROM messages m WHERE {w} GROUP BY b ORDER BY b"))?
         .query_map(pp(), |r| Ok(Count { key: r.get(0)?, label: r.get(0)?, count: r.get(1)? }))?
@@ -145,7 +145,7 @@ pub fn compute(c: &Connection, f: &Filters, tz_offset_secs: i64, bucket: Option<
     s.heatmap = vec![vec![0; 24]; 7];
     {
         let mut st = c.prepare(&format!(
-            "SELECT CAST(strftime('%w', m.ts/1000 + {off}, 'unixepoch') AS INTEGER), CAST(strftime('%H', m.ts/1000 + {off}, 'unixepoch') AS INTEGER), COUNT(*)
+            "SELECT CAST(strftime('%w', da_local(m.ts), 'unixepoch') AS INTEGER), CAST(strftime('%H', da_local(m.ts), 'unixepoch') AS INTEGER), COUNT(*)
              FROM messages m WHERE {w} GROUP BY 1, 2"
         ))?;
         let rows = st.query_map(pp(), |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))?;

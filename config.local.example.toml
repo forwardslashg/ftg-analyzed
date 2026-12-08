@@ -5,7 +5,8 @@
 enabled = false   # flip to true only if you want cloud AI available at all
 
 [cloud.keys]
-# Env vars win over these: OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, XAI_API_KEY, OPENROUTER_API_KEY
+# Env vars win over these: FEATHERLESS_API_KEY (default cloud provider), OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, XAI_API_KEY, OPENROUTER_API_KEY
+# featherless = "..."   # from https://featherless.ai/account/api-keys
 # openai = "sk-..."
 # anthropic = "sk-ant-..."
 # gemini = "AIza..."
