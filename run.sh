@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ./run.sh [serve|import <paths..>|embed [--rebuild]|summarize [--pause|--resume|--plan-only]|status|
-#           delete-chat <channel_id>|bench-embed [--sample N]|gen-fixture ...|mock-serve|qdrant|stop]
+#           delete-chat <channel_id>|bench-embed [--sample N]|gen-fixture ...|mock-serve|qdrant|stop|prune [--yes]]
 set -euo pipefail
 umask 077   # data, logs and summaries are private (700/600)
 cd "$(dirname "$0")"
@@ -33,6 +33,26 @@ ensure_ollama() {
   echo "Ollama is not answering at $url. Start it: sudo systemctl start ollama"; exit 1
 }
 
+# Stop only the Qdrant that this run.sh started: the pid file must name a live
+# process whose command line is a qdrant started with this repo's
+# data/qdrant/config.yaml. A stale pid file (PID reused by another program, or
+# a Qdrant started by hand or by someone else) is never killed.
+stop_qdrant() {
+  local pidf=data/qdrant/qdrant.pid pid cmd
+  [ -f "$pidf" ] || { echo "qdrant not started by run.sh (no pid file)"; return 0; }
+  pid="$(cat "$pidf" 2>/dev/null)"
+  if ! [[ "$pid" =~ ^[0-9]+$ ]] || ! kill -0 "$pid" 2>/dev/null; then
+    rm -f "$pidf"; echo "qdrant not running (removed stale pid file)"; return 0
+  fi
+  cmd="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)"
+  local pcwd; pcwd="$(readlink "/proc/$pid/cwd" 2>/dev/null || true)"
+  if [[ "$cmd" == *qdrant* && ( "$cmd" == *"$(pwd)/data/qdrant/config.yaml"* || ( "$pcwd" == "$(pwd)" && "$cmd" == *"data/qdrant/config.yaml"* ) ) ]]; then
+    kill "$pid" && rm -f "$pidf" && echo "qdrant stopped (pid $pid)"
+  else
+    echo "pid $pid in $pidf is not this repo's run.sh Qdrant; not stopping it"
+  fi
+}
+
 case "$CMD" in
   serve) ensure_qdrant; ensure_ollama; exec "$BIN" serve "$@" ;;
   import) [ $# -gt 0 ] || { echo "usage: ./run.sh import /path/to/exports [more paths] [--force]"; exit 1; }; exec "$BIN" import "$@" ;;
@@ -41,7 +61,7 @@ case "$CMD" in
              ensure_ollama; exec "$BIN" summarize "$@" ;;
   bench-embed) ensure_ollama; exec "$BIN" bench-embed "$@" ;;
   delete-chat) ensure_qdrant; exec "$BIN" delete-chat "$@" ;;
-  status|models|gen-fixture) exec "$BIN" "$CMD" "$@" ;;
+  status|models|gen-fixture|prune) exec "$BIN" "$CMD" "$@" ;;
   mock-serve)
     # No GPU needed: fake Ollama on :11435 (deterministic embeddings/answers).
     MOCK=""
@@ -56,6 +76,6 @@ case "$CMD" in
     sleep 0.5; ensure_qdrant
     "$BIN" embed && "$BIN" serve "$@" ;;
   qdrant) ensure_qdrant; echo "qdrant up" ;;
-  stop) [ -f data/qdrant/qdrant.pid ] && kill "$(cat data/qdrant/qdrant.pid)" 2>/dev/null && rm -f data/qdrant/qdrant.pid && echo "qdrant stopped" || echo "qdrant not started by run.sh" ;;
+  stop) stop_qdrant ;;
   *) echo "unknown command $CMD"; sed -n '2,3p' "$0"; exit 1 ;;
 esac

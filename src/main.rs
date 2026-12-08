@@ -69,6 +69,12 @@ enum Cmd {
         seed: u64,
     },
     /// Run a fake Ollama (for trying the app without a GPU).
+    /// List this app's unused Qdrant collections (old embedding models or
+    /// dimensions). Pass --yes to drop them.
+    Prune {
+        #[arg(long)]
+        yes: bool,
+    },
     MockOllama {
         #[arg(long, default_value = "127.0.0.1:11435")]
         bind: String,
@@ -164,6 +170,17 @@ async fn main() -> Result<()> {
             });
             let n = s.run(true, None).await?;
             println!("summarized {n} periods; {:?}", discord_analyzer::summarizer::counts(&c)?);
+        }
+        Cmd::Prune { yes } => {
+            let r = discord_analyzer::admin::prune_collections(&cfg, yes).await?;
+            println!("current collections: {}", r.current.join(", "));
+            if r.unused.is_empty() {
+                println!("no unused collections");
+            } else if yes {
+                println!("dropped: {}", r.dropped.join(", "));
+            } else {
+                println!("unused collections (dry run; pass --yes to drop): {}", r.unused.join(", "));
+            }
         }
         Cmd::Serve => server::serve(cfg).await?,
         Cmd::Models => {

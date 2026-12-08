@@ -141,3 +141,40 @@ pub async fn delete_chat(cfg: &Config, db: &Db, channel_id: &str) -> Result<Dele
 fn slug_for_match(s: &str) -> String {
     crate::summarizer::slug(s)
 }
+
+/// A Qdrant collection made by this app that the current embedding model and
+/// dimension no longer use.
+#[derive(Debug, serde::Serialize)]
+pub struct PruneReport {
+    pub current: Vec<String>,
+    pub unused: Vec<String>,
+    pub dropped: Vec<String>,
+    pub dry_run: bool,
+}
+
+/// List (and with `confirm`, drop) this app's unused collections: names that
+/// start with `{prefix}_` and end in `_messages`/`_windows`, except the pair
+/// for the currently configured embedding model + dimension (Settings
+/// overrides included). Collections from other apps (other prefixes) are
+/// never touched. Dropping is irreversible for that index, but vectors can be
+/// rebuilt with `embed`.
+pub async fn prune_collections(cfg: &Config, confirm: bool) -> Result<PruneReport> {
+    let q = Qdrant::from_config(cfg, "messages");
+    let prefix = format!("{}_", cfg.qdrant.collection_prefix);
+    let current = vec![cfg.collection("messages"), cfg.collection("windows")];
+    let mut unused: Vec<String> = q
+        .list_collections()
+        .await?
+        .into_iter()
+        .filter(|n| n.starts_with(&prefix) && (n.ends_with("_messages") || n.ends_with("_windows")) && !current.contains(n))
+        .collect();
+    unused.sort();
+    let mut dropped = vec![];
+    if confirm {
+        for n in &unused {
+            q.with_collection(n).drop_collection().await?;
+            dropped.push(n.clone());
+        }
+    }
+    Ok(PruneReport { current, unused, dropped, dry_run: !confirm })
+}
