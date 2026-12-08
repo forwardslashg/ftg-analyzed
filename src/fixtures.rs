@@ -62,6 +62,9 @@ pub struct GenOptions<'a> {
     /// Put guild/channel after messages[] to exercise the two-pass path.
     pub header_last: bool,
     pub id_base: u64,
+    /// Append a few messages dated yesterday/today with known, unknown and
+    /// channel mentions and custom emoji (for UI checks).
+    pub qa_tail: bool,
 }
 
 impl Default for GenOptions<'_> {
@@ -79,6 +82,7 @@ impl Default for GenOptions<'_> {
             seed: 42,
             header_last: false,
             id_base: 1_200_000_000_000_000_000,
+            qa_tail: false,
         }
     }
 }
@@ -212,6 +216,43 @@ pub fn generate(path: &Path, o: &GenOptions) -> Result<(u64, u64)> {
         }
         n += 1;
     }
+    if o.qa_tail {
+        // Round 2 QA: a few recent messages so "Today at"/"Yesterday at",
+        // unknown mentions and custom-emoji placeholders can be checked live.
+        // Today/yesterday in America/Chicago (the app's default day boundary).
+        let chi = crate::tz::TzSpec::Named(chrono_tz::America::Chicago);
+        let now = chrono::Utc::now().timestamp_millis();
+        let today = chi.midnight_ms(chi.local_date(now));
+        let yesterday = chi.midnight_ms(chi.local_date(now) - chrono::Duration::days(1));
+        let hour = 3_600_000;
+        // Keep "today" messages in the past even right after midnight.
+        let today_a = (today + 9 * hour).min(now - 120_000).max(today);
+        let today_b = (today + 10 * hour).min(now - 60_000).max(today);
+        let tail: Vec<(i64, String)> = vec![
+            (yesterday + 14 * hour, format!("yesterday: hey <@{}> did you see this? <:pog:600000000000000001>", PEOPLE[1].0)),
+            (yesterday + 20 * hour, "replying to someone who left the server: <@999999999999999999> and <#999999999999999998>".to_string()),
+            (today_a, format!("today: <@{}> ping <@999999999999999999> <:kappa:600000000000000002>", PEOPLE[2].0)),
+            (today_b, "today (edited later): sources [1][2] [1, 2] [1-3]".to_string()),
+        ];
+        for (i, (t, content)) in tail.into_iter().enumerate() {
+            if n > 0 || i > 0 {
+                out(&mut w, &mut bytes, ",")?;
+            }
+            let m = json!({
+                "id": (o.id_base + 900_000 + i as u64).to_string(),
+                "type": "Default",
+                "timestamp": iso(t),
+                "timestampEdited": if i == 3 { serde_json::Value::String(iso(t + 60_000)) } else { serde_json::Value::Null },
+                "callEndedTimestamp": null,
+                "isPinned": false,
+                "content": content,
+                "author": author_json(i % people),
+                "attachments": [], "embeds": [], "stickers": [], "reactions": [], "mentions": [], "inlineEmojis": []
+            });
+            out(&mut w, &mut bytes, &serde_json::to_string(&m)?)?;
+            n += 1;
+        }
+    }
     out(&mut w, &mut bytes, "]")?;
     if o.header_last {
         out(&mut w, &mut bytes, ",")?;
@@ -247,7 +288,7 @@ pub fn generate_set(dir: &Path, scale: u64) -> Result<Vec<std::path::PathBuf>> {
     let chans = [("910000000000000001", "general", 1u64), ("910000000000000002", "gaming", 2), ("910000000000000003", "dev-log", 3)];
     for (id, name, seed) in chans {
         let p = dir.join(format!("Synthetic Guild - Text Channels - {name} [{id}].json"));
-        generate(&p, &GenOptions { channel_id: id, channel_name: name, messages: Some(300 * scale), seed, id_base: 1_200_000_000_000_000_000 + seed * 10_000_000, ..Default::default() })?;
+        generate(&p, &GenOptions { channel_id: id, channel_name: name, messages: Some(300 * scale), seed, id_base: 1_200_000_000_000_000_000 + seed * 10_000_000, qa_tail: name == "general", ..Default::default() })?;
         out.push(p);
     }
     let p = dir.join("Direct Messages - Basil [930000000000000001].json");

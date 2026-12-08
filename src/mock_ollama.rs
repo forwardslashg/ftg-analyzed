@@ -69,7 +69,8 @@ pub fn router(c: Arc<Counters>) -> Router {
                     let first_line = last.lines().find(|l| !l.trim().is_empty()).unwrap_or("").chars().take(80).collect::<String>();
                     let lines = last.lines().count();
                     let content = if last.contains("Question:") {
-                        "Mock answer based on the sources [1].".to_string()
+                        // Mixed citation forms so the UI's citation links can be checked live.
+                        "Mock answer based on the sources [1]. Adjacent citations [1][2]. A list [1, 2]. A range [1-3].".to_string()
                     } else {
                         format!("- Mock summary ({lines} input lines) of: {first_line}")
                     };
