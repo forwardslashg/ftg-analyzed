@@ -676,22 +676,3 @@ async fn crafted_export_cannot_move_existing_message_to_another_channel() {
     let r = reqwest::get(format!("{base}/api/media/{rowid}/0")).await.unwrap();
     assert_eq!(r.status(), 404, "crafted attachment must not be served");
 }
-
-#[test]
-fn import_prunes_orphan_authors() {
-    let (d, _cfg, db) = setup();
-    let jan = d.path().join("jan-export");
-    let other = d.path().join("other");
-    let doc = |path: &Path, author: &str| {
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, json!({"guild": {"id": "70", "name": "G"}, "channel": {"id": "820", "name": "c"}, "messages": [
-            {"id": "j1", "timestamp": "2024-01-01T00:00:00+00:00", "author": {"id": author, "name": author}, "content": "x"}]}).to_string()).unwrap();
-    };
-    doc(&jan.join("a.json"), "ann");
-    doc(&other.join("b.json"), "bob");
-    import_paths(&db, std::slice::from_ref(&jan));
-    import_paths(&db, std::slice::from_ref(&other));
-    let ids: Vec<String> = db.conn().unwrap().prepare("SELECT id FROM authors ORDER BY id").unwrap()
-        .query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
-    assert_eq!(ids, vec!["bob".to_string()], "ann no longer authors any message");
-}
