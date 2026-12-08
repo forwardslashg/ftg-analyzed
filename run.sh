@@ -71,6 +71,15 @@ case "$CMD" in
     # binary running `mock-ollama`. Otherwise it is left alone and we stop.
     MOCK=""
     MOCK_PORT="${DA_MOCK_PORT:-11435}"
+    # Check the serve port before starting anything, so a busy port doesn't
+    # leave a half-started mock behind (and the error is clear).
+    SERVE_BIND="$("$BIN" print-bind)"
+    SERVE_PORT="${SERVE_BIND##*:}"
+    if [ -n "$(ss -ltnH "sport = :$SERVE_PORT" 2>/dev/null)" ]; then
+      echo "mock-serve: the serve address $SERVE_BIND is already in use; not starting the mock Ollama."
+      echo "stop that server yourself, or use another port (DA_BIND=127.0.0.1:<port>)."
+      exit 1
+    fi
     WANT="$("$BIN" mock-ollama --print-version)"
     pidf=data/mock-ollama.pid
     owns_mock() {
@@ -110,7 +119,16 @@ case "$CMD" in
     else
       start_mock
     fi
-    if [ -n "$MOCK" ]; then trap 'kill $MOCK 2>/dev/null; rm -f "$pidf"' EXIT; trap 'exit 143' TERM INT; fi
+    if [ -n "$MOCK" ]; then
+      if [ "${DA_KEEP_MOCK:-0}" = "1" ]; then
+        echo "mock Ollama started (pid $MOCK); DA_KEEP_MOCK=1: it keeps running after mock-serve exits"
+        trap 'echo "mock-serve exited; mock Ollama (pid $MOCK) left running (DA_KEEP_MOCK=1)"' EXIT
+      else
+        echo "mock Ollama started (pid $MOCK); it will be stopped when mock-serve exits (set DA_KEEP_MOCK=1 to keep it running)"
+        trap 'kill $MOCK 2>/dev/null; rm -f "$pidf"; echo "mock-serve exited; stopped the mock Ollama it started (pid $MOCK)"' EXIT
+      fi
+      trap 'exit 143' TERM INT
+    fi
     export DA_OLLAMA_URL="http://127.0.0.1:$MOCK_PORT"
     sleep 0.5; ensure_qdrant
     "$BIN" embed && "$BIN" serve "$@" ;;

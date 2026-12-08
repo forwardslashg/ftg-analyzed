@@ -182,7 +182,9 @@ impl<'a> Writer<'a> {
                    has_attachment,attachments_json,embeds_json,stickers_json,reactions_json,mentions_json,inline_emojis_json,import_path)
                  VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
                  ON CONFLICT(id) DO UPDATE SET channel_id=excluded.channel_id, author_id=excluded.author_id, ts=excluded.ts,
-                   import_path=excluded.import_path,
+                   -- Beatrice (round 3): never move an existing message to another
+                   -- import; only fill provenance that is still unknown.
+                   import_path=COALESCE(messages.import_path, excluded.import_path),
                    ts_edited=excluded.ts_edited, call_ended=excluded.call_ended, type=excluded.type, is_pinned=excluded.is_pinned,
                    content=excluded.content, reply_to=excluded.reply_to, has_attachment=excluded.has_attachment,
                    attachments_json=excluded.attachments_json, embeds_json=excluded.embeds_json, stickers_json=excluded.stickers_json,

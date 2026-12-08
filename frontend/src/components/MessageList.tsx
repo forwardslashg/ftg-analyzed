@@ -22,11 +22,14 @@ export function Avatar({ name, url, color, userId, loadRemote, size = 40 }: { na
   const [broken, setBroken] = useState(false);
   // Discord's own default avatars (cdn .../embed/avatars/N.png) are just a
   // coloured circle; draw that locally instead of fetching it.
-  const isDefault = !!url && /\/embed\/avatars\/\d\.png/.test(url);
+  const def = url ? /\/embed\/avatars\/([0-5])\.png/.exec(url) : null;
+  const isDefault = !!def;
   if (loadRemote && url && !isDefault && !broken) return <img className="avatar" src={url} width={size} height={size} alt="" referrerPolicy="no-referrer" onError={() => setBroken(true)} />;
   let h = 0;
   for (const c of name) h = (h * 31 + c.charCodeAt(0)) >>> 0;
-  const bg = userId ? defaultAvatarColor(userId) : color && /^#[0-9a-f]{6}$/i.test(color) ? color : DISCORD_DEFAULT_AVATARS[h % 6];
+  // Prefer the default-avatar index the export recorded (Discord's own choice
+  // for that user); otherwise Discord's rule (user_id >> 22) % 6.
+  const bg = def ? DISCORD_DEFAULT_AVATARS[Number(def[1])] : userId ? defaultAvatarColor(userId) : color && /^#[0-9a-f]{6}$/i.test(color) ? color : DISCORD_DEFAULT_AVATARS[h % 6];
   return <div className="avatar avatar-fallback" style={{ width: size, height: size, background: bg }}>{(name[0] || "?").toUpperCase()}</div>;
 }
 

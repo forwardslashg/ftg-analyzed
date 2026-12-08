@@ -10,24 +10,55 @@ export type MdCtx = {
   emojiUrl?: (id: string, animated: boolean) => string | undefined;
 };
 
-/// "[2]", "[1, 2]" or "[1-3]" keep their original text; each number is its
-/// own clickable citation button. A range links each of its numbers to the
-/// first source of the range's start (the written range is not expanded).
+const citeBtn = (label: string, n: number, ctx: MdCtx, key: string) => (
+  <button key={key} className="cite cite-num" onClick={() => ctx.onCite!(n)}>{label}</button>
+);
+
+/// "[2]", "[1, 2]" or "[1-3]" keep their original text; each written number
+/// is its own clickable citation button. Inside a range "[a-b]" the dash is
+/// a <details> toggle that reveals the middle numbers (2 … b-1), each
+/// clickable too, so "[1-3]" can reach source 2 without changing the text.
 function citationButtons(t: string, ctx: MdCtx, key: string): ReactNode[] {
   if (!ctx.onCite) return [t];
   const inner = t.slice(1, -1);
+  const toks = inner.match(/\d+|[^\d]+/g) ?? [];
   const parts: ReactNode[] = ["["];
-  const re = /\d+|[^\d]+/g;
-  let m: RegExpExecArray | null;
   let i = 0;
-  while ((m = re.exec(inner))) {
-    const tok = m[0];
+  let k = 0;
+  while (i < toks.length) {
+    const tok = toks[i];
     if (/^\d+$/.test(tok)) {
-      const n = Number(tok);
-      parts.push(<button key={`${key}-${i++}`} className="cite cite-num" onClick={() => ctx.onCite!(n)}>{tok}</button>);
+      const sep = toks[i + 1] ?? "";
+      const endTok = toks[i + 2];
+      if (/^\s*[-–]\s*$/.test(sep) && endTok && /^\d+$/.test(endTok)) {
+        const a = Number(tok), b = Number(endTok);
+        parts.push(citeBtn(tok, a, ctx, `${key}-${k++}`));
+        const middle: ReactNode[] = [];
+        if (b > a + 1 && b - a < 50) {
+          for (let n = a + 1; n < b; n++) {
+            if (middle.length) middle.push(", ");
+            middle.push(citeBtn(String(n), n, ctx, `${key}-${k++}`));
+          }
+        }
+        if (middle.length) {
+          parts.push(
+            <details key={`${key}-${k++}`} className="cite-range">
+              <summary title="Show the sources in this range">{sep}</summary>
+              <span className="cite-range-more">{middle}</span>
+            </details>,
+          );
+        } else {
+          parts.push(sep);
+        }
+        parts.push(citeBtn(endTok, b, ctx, `${key}-${k++}`));
+        i += 3;
+        continue;
+      }
+      parts.push(citeBtn(tok, Number(tok), ctx, `${key}-${k++}`));
     } else {
       parts.push(tok);
     }
+    i += 1;
   }
   parts.push("]");
   return [<span key={key} className="cite-group">{parts}</span>];

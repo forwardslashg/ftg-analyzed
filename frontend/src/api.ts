@@ -116,7 +116,9 @@ export const fmtDiscord = (ts: number, now: Date = new Date()) => {
   const y = new Date(now); y.setDate(now.getDate() - 1);
   if (sameDay(d, now)) return `Today at ${fmtTime(ts)}`;
   if (sameDay(d, y)) return `Yesterday at ${fmtTime(ts)}`;
-  return `${d.toLocaleDateString()} ${fmtTime(ts)}`;
+  // Older dates: same long form as the day dividers, e.g. "January 24, 2024 2:18 AM".
+  const time = d.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
+  return `${fmtDayHeader(ts)} ${time}`;
 };
 export const fmtTime = (ts: number) => new Date(ts).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
 export const fmtFull = (ts: number) => new Date(ts).toLocaleString();

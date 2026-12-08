@@ -112,54 +112,101 @@ pub fn query(c: &Connection, where_sql: &str, params: Vec<SqlValue>, order_limit
 }
 
 static MENTION_RE: std::sync::LazyLock<regex::Regex> =
-    std::sync::LazyLock::new(|| regex::Regex::new(r"<@(!|&)?(\d+)>").unwrap());
+    std::sync::LazyLock::new(|| regex::Regex::new(r"<@(!|&)?(\d+)>|<#(\d+)>").unwrap());
+
+static EMOJI_RE: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"<(a?):(\w+):(\d+)>").unwrap());
+
+fn is_empty_array(v: &Value) -> bool {
+    !v.is_array() || v.as_array().map(|a| a.is_empty()).unwrap_or(true)
+}
+
+fn lookup_names(c: &Connection, sql: &str, ids: &std::collections::HashSet<String>) -> Result<std::collections::HashMap<String, String>> {
+    let mut names = std::collections::HashMap::new();
+    if ids.is_empty() {
+        return Ok(names);
+    }
+    // ids come from \d+ in the content, so they are safe to inline.
+    let list = ids.iter().map(|i| format!("'{i}'")).collect::<Vec<_>>().join(",");
+    let mut st = c.prepare(&format!("{sql} IN ({list})"))?;
+    for r in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (id, n) = r?;
+        names.insert(id, n);
+    }
+    Ok(names)
+}
 
 /// Fill `mentions` for messages whose export left it empty: DiscordChatExporter
 /// only lists mentions when the export was made with that option, but the
-/// content still has `<@id>` / `<@!id>` / `<@&role>` tokens. Each entry is
-/// `{"id", "name", "kind": "user"|"role"}`; `name` is null when unknown.
+/// content still has `<@id>` / `<@!id>` / `<@&role>` / `<#channel>` tokens.
+/// Each entry is `{"id", "name", "kind": "user"|"role"|"channel"}`; `name` is
+/// null when unknown.
+/// Also fill `inline_emojis` from `<:name:id>` / `<a:name:id>` tokens:
+/// `{"id", "name", "animated", "code"}`.
 fn resolve_mentions(c: &Connection, msgs: &mut [MessageView]) -> Result<()> {
     use serde_json::json;
-    let mut need: Vec<usize> = vec![];
-    let mut ids: std::collections::HashSet<String> = Default::default();
+    let mut need_m: Vec<usize> = vec![];
+    let mut need_e: Vec<usize> = vec![];
+    let mut user_ids: std::collections::HashSet<String> = Default::default();
+    let mut chan_ids: std::collections::HashSet<String> = Default::default();
     for (i, m) in msgs.iter().enumerate() {
-        let empty = !m.mentions.is_array() || m.mentions.as_array().map(|a| a.is_empty()).unwrap_or(true);
-        if empty && m.content.contains("<@") {
-            need.push(i);
+        if is_empty_array(&m.mentions) && (m.content.contains("<@") || m.content.contains("<#")) {
+            need_m.push(i);
             for cap in MENTION_RE.captures_iter(&m.content) {
-                if cap.get(1).map(|x| x.as_str()) != Some("&") {
-                    ids.insert(cap[2].to_string());
+                if let Some(ch) = cap.get(3) {
+                    chan_ids.insert(ch.as_str().to_string());
+                } else if cap.get(1).map(|x| x.as_str()) != Some("&") {
+                    user_ids.insert(cap[2].to_string());
                 }
             }
         }
-    }
-    if need.is_empty() {
-        return Ok(());
-    }
-    let mut names: std::collections::HashMap<String, String> = Default::default();
-    if !ids.is_empty() {
-        let list = ids.iter().map(|i| format!("'{}'", i.replace('\'', ""))).collect::<Vec<_>>().join(",");
-        let mut st = c.prepare(&format!("SELECT id, COALESCE(NULLIF(nickname,''), name) FROM authors WHERE id IN ({list})"))?;
-        for r in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
-            let (id, n) = r?;
-            names.insert(id, n);
+        if is_empty_array(&m.inline_emojis) && (m.content.contains("<:") || m.content.contains("<a:")) {
+            need_e.push(i);
         }
     }
-    for i in need {
+    if !need_m.is_empty() {
+        let users = lookup_names(c, "SELECT id, COALESCE(NULLIF(nickname,''), name) FROM authors WHERE id", &user_ids)?;
+        let chans = lookup_names(c, "SELECT id, name FROM channels WHERE id", &chan_ids)?;
+        for i in need_m {
+            let m = &mut msgs[i];
+            let mut out = vec![];
+            let mut seen = std::collections::HashSet::new();
+            for cap in MENTION_RE.captures_iter(&m.content) {
+                let (kind, id) = if let Some(ch) = cap.get(3) {
+                    ("channel", ch.as_str().to_string())
+                } else if cap.get(1).map(|x| x.as_str()) == Some("&") {
+                    ("role", cap[2].to_string())
+                } else {
+                    ("user", cap[2].to_string())
+                };
+                if !seen.insert((kind, id.clone())) {
+                    continue;
+                }
+                let name = match kind {
+                    "user" => users.get(&id).cloned(),
+                    "channel" => chans.get(&id).cloned(),
+                    _ => None,
+                };
+                out.push(json!({"id": id, "name": name, "kind": kind}));
+            }
+            if !out.is_empty() {
+                m.mentions = Value::Array(out);
+            }
+        }
+    }
+    for i in need_e {
         let m = &mut msgs[i];
         let mut out = vec![];
         let mut seen = std::collections::HashSet::new();
-        for cap in MENTION_RE.captures_iter(&m.content) {
-            let role = cap.get(1).map(|x| x.as_str()) == Some("&");
-            let id = cap[2].to_string();
-            if !seen.insert((role, id.clone())) {
+        for cap in EMOJI_RE.captures_iter(&m.content) {
+            let id = cap[3].to_string();
+            if !seen.insert(id.clone()) {
                 continue;
             }
-            let name = if role { None } else { names.get(&id).cloned() };
-            out.push(json!({"id": id, "name": name, "kind": if role { "role" } else { "user" }}));
+            out.push(json!({"id": id, "name": &cap[2], "animated": &cap[1] == "a", "code": &cap[0]}));
         }
         if !out.is_empty() {
-            m.mentions = Value::Array(out);
+            m.inline_emojis = Value::Array(out);
         }
     }
     Ok(())

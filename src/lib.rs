@@ -18,3 +18,4 @@ pub mod settings;
 pub mod stats;
 pub mod summarizer;
 pub mod tz;
+pub mod citations;

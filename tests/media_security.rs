@@ -476,3 +476,108 @@ fn catalog_tmp_files_are_cleaned_on_startup() {
     assert!(cache.join("models-featherless.json").exists());
     assert!(cache.join(".models-dir.tmp").exists());
 }
+
+fn set_msg_local_path(db: &discord_analyzer::db::Db, id: &str, local: &Path) -> i64 {
+    let c = db.conn().unwrap();
+    let (rowid, att): (i64, String) = c.query_row("SELECT rowid, attachments_json FROM messages WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    let mut v: serde_json::Value = serde_json::from_str(&att).unwrap();
+    v[0]["localPath"] = json!(local.to_string_lossy());
+    c.execute("UPDATE messages SET attachments_json=?1 WHERE rowid=?2", rusqlite::params![v.to_string(), rowid]).unwrap();
+    rowid
+}
+
+/// Beatrice (round 3, b): legacy messages (import_path NULL) in a channel
+/// imported from several folders fell back to all channel roots, so a stored
+/// localPath into a spoofing export's folder was served (200). Now the stored
+/// localPath must also be the attachment's own relative url.
+#[tokio::test]
+async fn legacy_spoof_in_multi_import_channel_is_refused() {
+    let (d, cfg, db) = setup();
+    let jan = d.path().join("jan-export");
+    let home = d.path().join("home");
+    let doc = |path: &Path, msgs: serde_json::Value| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, json!({"guild": {"id": "70", "name": "G"}, "channel": {"id": "820", "name": "c"}, "messages": msgs}).to_string()).unwrap();
+    };
+    doc(&jan.join("a.json"), json!([{"id": "j1", "timestamp": "2024-01-01T00:00:00+00:00", "author": {"id": "1", "name": "ann"}, "content": "pic",
+        "attachments": [{"url": "pic.png", "fileName": "pic.png"}]}]));
+    png(&jan.join("pic.png"), b"JAN");
+    doc(&home.join("b.json"), json!([{"id": "h1", "timestamp": "2024-02-01T00:00:00+00:00", "author": {"id": "1", "name": "ann"}, "content": "other",
+        "attachments": [{"url": "private.png", "fileName": "private.png"}]}]));
+    png(&home.join("private.png"), b"SECRET");
+    import_paths(&db, std::slice::from_ref(&jan));
+    import_paths(&db, std::slice::from_ref(&home));
+    // Legacy state: provenance unknown for both, as after migrating a DB where
+    // both imports predate import_path.
+    db.conn().unwrap().execute("UPDATE messages SET import_path=NULL", []).unwrap();
+    let j1 = set_msg_local_path(&db, "j1", &home.join("private.png"));
+    let base = spawn(cfg, db.clone()).await;
+    let r = reqwest::get(format!("{base}/api/media/{j1}/0")).await.unwrap();
+    assert_eq!(r.status(), 404, "legacy spoofed localPath must be refused");
+    // The legitimate legacy attachment (localPath = its own url in jan) still works.
+    let j1b = set_msg_local_path(&db, "j1", &jan.join("pic.png"));
+    let r = reqwest::get(format!("{base}/api/media/{j1b}/0")).await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert!(r.bytes().await.unwrap().ends_with(b"JAN"));
+}
+
+/// Beatrice (round 3, a): importing an export that reuses an existing message
+/// id must not move that message's provenance to the new import.
+#[test]
+fn import_never_overwrites_existing_import_path() {
+    let (d, _cfg, db) = setup();
+    let jan = d.path().join("jan-export");
+    let home = d.path().join("home");
+    let doc = |path: &Path, content: &str| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, json!({"guild": {"id": "70", "name": "G"}, "channel": {"id": "820", "name": "c"}, "messages": [
+            {"id": "j1", "timestamp": "2024-01-01T00:00:00+00:00", "author": {"id": "1", "name": "ann"}, "content": content}]}).to_string()).unwrap();
+    };
+    doc(&jan.join("a.json"), "original");
+    doc(&home.join("b.json"), "crafted");
+    import_paths(&db, std::slice::from_ref(&jan));
+    let c = db.conn().unwrap();
+    let before: String = c.query_row("SELECT import_path FROM messages WHERE id='j1'", [], |r| r.get(0)).unwrap();
+    assert!(before.ends_with("jan-export/a.json"), "{before}");
+    drop(c);
+    let r = import_paths(&db, std::slice::from_ref(&home));
+    assert_eq!(r[0].status, "imported", "{r:?}");
+    let after: String = db.conn().unwrap().query_row("SELECT import_path FROM messages WHERE id='j1'", [], |r| r.get(0)).unwrap();
+    assert_eq!(after, before, "provenance must stay with the first import");
+}
+
+#[test]
+fn messages_api_resolves_channel_mentions_and_inline_emojis() {
+    let (d, _cfg, db) = setup();
+    let p = d.path().join("m.json");
+    std::fs::write(&p, json!({"guild": {"id": "70", "name": "G"}, "channel": {"id": "830", "name": "general"}, "messages": [
+        {"id": "c1", "timestamp": "2024-01-01T00:00:00+00:00", "author": {"id": "1", "name": "ann"},
+         "content": "see <#830> and <#123> hi <@1> <:pog:600000000000000001> <a:dance:600000000000000002> <:pog:600000000000000001>", "mentions": [], "inlineEmojis": []}
+    ]}).to_string()).unwrap();
+    import_paths(&db, std::slice::from_ref(&p));
+    let c = db.conn().unwrap();
+    let v = discord_analyzer::messages::query(&c, "m.id='c1'", vec![], "").unwrap();
+    assert_eq!(v[0].mentions, json!([
+        {"id": "830", "name": "general", "kind": "channel"},
+        {"id": "123", "name": null, "kind": "channel"},
+        {"id": "1", "name": "ann", "kind": "user"}
+    ]));
+    assert_eq!(v[0].inline_emojis, json!([
+        {"id": "600000000000000001", "name": "pog", "animated": false, "code": "<:pog:600000000000000001>"},
+        {"id": "600000000000000002", "name": "dance", "animated": true, "code": "<a:dance:600000000000000002>"}
+    ]));
+}
+
+#[cfg(unix)]
+#[test]
+fn cache_cleanup_refuses_symlinked_cache_dir() {
+    let (d, mut cfg, _db) = setup();
+    cfg.data_dir = d.path().join("data");
+    std::fs::create_dir_all(&cfg.data_dir).unwrap();
+    let target = d.path().join("elsewhere");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join(".models-1-x-2.tmp"), b"x").unwrap();
+    std::os::unix::fs::symlink(&target, cfg.data_dir.join("cache")).unwrap();
+    assert_eq!(discord_analyzer::llm::catalog::cleanup_tmp(&cfg), 0);
+    assert!(target.join(".models-1-x-2.tmp").exists());
+}

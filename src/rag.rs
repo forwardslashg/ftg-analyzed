@@ -182,5 +182,7 @@ pub async fn ask(cfg: &Config, db: &Db, req: AskRequest) -> Result<AskResponse, 
 Cite sources inline like [2] or [1][3] after each claim. If the sources don't answer the question, say so. Be concise.";
     let user = format!("Sources:\n\n{}\n\nQuestion: {}", blocks.join("\n\n"), req.question);
     let answer = provider.chat(&[ChatMsg::system(system), ChatMsg::user(user)]).await?;
+    // Drop citations to sources that don't exist (e.g. [7] with 5 sources).
+    let answer = crate::citations::clamp_citations(&answer, sources.len());
     Ok(AskResponse { answer, provider: provider.label(), left_machine: !provider.is_local(), sources, warnings })
 }

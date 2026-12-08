@@ -16,7 +16,8 @@ export function MemberList({ channelId, loadRemote }: { channelId: string; loadR
   for (const m of members) {
     const roles = (m.roles ?? []).filter((r) => r.name && r.name !== "@everyone");
     const top = roles.slice().sort((a, b) => (b.position ?? 0) - (a.position ?? 0))[0];
-    const key = top?.name ?? "Members";
+    // "Member" (and no roles at all) is the fallback group "MEMBER".
+    const key = top?.name ?? "Member";
     if (!groups.has(key)) groups.set(key, { color: top?.color, pos: top?.position ?? -1, list: [] });
     groups.get(key)!.list.push(m);
   }

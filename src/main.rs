@@ -82,6 +82,9 @@ enum Cmd {
         #[arg(long)]
         print_version: bool,
     },
+    /// Print the configured server.bind (after config.local.toml and DA_BIND), for run.sh.
+    #[command(hide = true)]
+    PrintBind,
 }
 
 #[tokio::main]
@@ -250,6 +253,9 @@ async fn main() -> Result<()> {
                     println!("{}", p.display());
                 }
             }
+        }
+        Cmd::PrintBind => {
+            println!("{}", cfg.server.bind);
         }
         Cmd::MockOllama { print_version: true, .. } => {
             println!("{}", serde_json::json!({"mock": "discord-analyzer", "version": mock_ollama::MOCK_VERSION, "build": mock_ollama::MOCK_BUILD}));

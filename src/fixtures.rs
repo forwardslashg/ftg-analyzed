@@ -97,9 +97,21 @@ pub fn author_json(i: usize) -> serde_json::Value {
         "id": id, "name": name, "discriminator": "0000", "nickname": nick,
         "color": (["#E91E63", "#3498DB", "#2ECC71", "#F1C40F", "#9B59B6", "#E67E22"][i % 6]),
         "isBot": false,
-        "roles": [{"id": "300000000000000001", "name": "Member", "color": null, "position": 1}],
+        "roles": roles_json(i % PEOPLE.len()),
         "avatarUrl": format!("https://cdn.discordapp.com/embed/avatars/{}.png", i % 5)
     })
+}
+
+/// Round 5: a couple of extra roles so the member list groups by role.
+/// aurora -> Admin, basil -> Moderator; everyone else only has "Member",
+/// which is the member list's fallback group.
+fn roles_json(i: usize) -> serde_json::Value {
+    let member = json!({"id": "300000000000000001", "name": "Member", "color": null, "position": 1});
+    match i {
+        0 => json!([member, {"id": "300000000000000002", "name": "Admin", "color": "#E91E63", "position": 10}]),
+        1 => json!([member, {"id": "300000000000000003", "name": "Moderator", "color": "#3498DB", "position": 5}]),
+        _ => json!([member]),
+    }
 }
 
 /// Writes one export file. Returns (messages, bytes).

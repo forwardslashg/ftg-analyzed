@@ -80,7 +80,17 @@ pub fn router(c: Arc<Counters>) -> Router {
                     let lines = last.lines().count();
                     let content = if last.contains("Question:") {
                         // Mixed citation forms so the UI's citation links can be checked live.
-                        "Mock answer based on the sources [1]. Adjacent citations [1][2]. A list [1, 2]. A range [1-3].".to_string()
+                        // Count the numbered sources in the prompt ("[n] ..." blocks
+                        // between "Sources:" and "Question:") and clamp citations to it.
+                        let block = last.split("Sources:").nth(1).unwrap_or("").split("Question:").next().unwrap_or("");
+                        let n_sources = block.lines().filter(|l| {
+                            let l = l.trim_start();
+                            l.starts_with('[') && l[1..].chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)
+                        }).count();
+                        crate::citations::clamp_citations(
+                            "Mock answer based on the sources [1]. Adjacent citations [1][2]. A list [1, 2]. A range [1-3].",
+                            n_sources,
+                        )
                     } else {
                         format!("- Mock summary ({lines} input lines) of: {first_line}")
                     };

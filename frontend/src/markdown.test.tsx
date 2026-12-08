@@ -43,11 +43,20 @@ describe("QA: citations, mentions and custom emoji", () => {
     const clicked: number[] = [];
     const { container } = render(<Markdown text="Alpha [1]. Beta [2][3]. Gamma [4, 5]. Delta [6-8]." ctx={{ onCite: (n) => clicked.push(n) }} />);
     const btns = [...container.querySelectorAll("button.cite")];
-    expect(btns.map((b) => b.textContent)).toEqual(["1", "2", "3", "4", "5", "6", "8"]);
-    // The original citation text is kept as written.
-    expect([...container.querySelectorAll(".cite-group")].map((g) => g.textContent)).toEqual(["[1]", "[2]", "[3]", "[4, 5]", "[6-8]"]);
+    expect(btns.map((b) => b.textContent)).toEqual(["1", "2", "3", "4", "5", "6", "7", "8"]);
+    // The original citation text is kept as written; a range's middle numbers
+    // sit in a closed <details> behind the dash and are clickable once opened.
+    const written = [...container.querySelectorAll(".cite-group")].map((g) => {
+      const c = g.cloneNode(true) as HTMLElement;
+      c.querySelectorAll(".cite-range-more").forEach((e) => e.remove());
+      return c.textContent;
+    });
+    expect(written).toEqual(["[1]", "[2]", "[3]", "[4, 5]", "[6-8]"]);
+    const mid = container.querySelector("details.cite-range button") as HTMLButtonElement;
+    mid.click();
+    expect(clicked).toEqual([7]);
     (btns[5] as HTMLButtonElement).click();
-    expect(clicked).toEqual([6]);
+    expect(clicked).toEqual([7, 6]);
   });
   it("renders mentions and channel links as names", () => {
     const ctx = { mention: (id: string) => (id === "111" ? "Alice" : undefined), channel: (id: string) => (id === "333" ? "general" : undefined) };

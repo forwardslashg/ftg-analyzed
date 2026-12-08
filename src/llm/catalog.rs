@@ -150,6 +150,11 @@ pub fn search<'a>(cat: &'a Catalog, q: &str) -> Vec<&'a CatalogModel> {
 /// are removed (symlinks and directories are left alone).
 pub fn cleanup_tmp(cfg: &Config) -> usize {
     let dir = cfg.data_dir.join("cache");
+    // If data/cache itself is a symlink, don't clean inside its target.
+    match std::fs::symlink_metadata(&dir) {
+        Ok(md) if md.is_dir() => {}
+        _ => return 0,
+    }
     let Ok(rd) = std::fs::read_dir(&dir) else { return 0 };
     let mut n = 0;
     for e in rd.flatten() {

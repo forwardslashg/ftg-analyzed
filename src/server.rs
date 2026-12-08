@@ -754,6 +754,25 @@ async fn media(State(s): State<AppState>, Path((rowid, idx)): Path<(i64, usize)>
         if !inside {
             anyhow::bail!("path outside imported export folders");
         }
+        // Legacy messages (no import_path) in a channel with several imports
+        // fall back to all of that channel's roots. Old drafts could store an
+        // export-supplied localPath, so also require that the stored path is
+        // the attachment's own relative url resolved somewhere (the url must
+        // be a safe relative path, and localPath must end with it).
+        if import_path.is_none() {
+            let raw_url = a.get("url").and_then(|u| u.as_str()).unwrap_or("").replace("%20", " ");
+            let rel = std::path::Path::new(&raw_url);
+            let safe = !raw_url.is_empty()
+                && rel.is_relative()
+                && !raw_url.starts_with('/')
+                && !raw_url.starts_with('\\')
+                && !rel.components().any(|c| {
+                    matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_) | std::path::Component::CurDir)
+                });
+            if !safe || !p.ends_with(rel) {
+                anyhow::bail!("stored localPath does not match the attachment url");
+            }
+        }
         if !p.is_file() {
             anyhow::bail!("not a file");
         }
