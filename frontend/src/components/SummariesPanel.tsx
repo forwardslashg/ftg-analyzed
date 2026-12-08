@@ -8,7 +8,6 @@ export function SummariesPanel({ channelId, guildId, open }: { channelId?: strin
   const [status, setStatus] = useState<any>(null);
   const [sel, setSel] = useState<{ channel: string; level: string; period: string } | null>(null);
   const [content, setContent] = useState<string>("");
-  const [path, setPath] = useState("");
   const refresh = () => {
     api.summaries({ channel: channelId, guild: channelId ? undefined : guildId, level }).then(setItems).catch(() => setItems([]));
     api.sumStatus().then(setStatus).catch(() => {});
@@ -18,7 +17,7 @@ export function SummariesPanel({ channelId, guildId, open }: { channelId?: strin
   useEffect(() => { if (open && channelId) { setLevel(open.level); setSel({ channel: channelId, ...open }); } }, [open, channelId]);
   useEffect(() => {
     if (!sel) return;
-    api.summary(sel.channel, sel.level, sel.period).then((s) => { setContent(s.content); setPath(s.path); }).catch((e) => { setContent(`_${e.message}_`); setPath(""); });
+    api.summary(sel.channel, sel.level, sel.period).then((s) => { setContent(s.content); }).catch((e) => { setContent(`_${e.message}_`); ; });
   }, [sel]);
   const c = status?.status?.counts ?? {};
   const tot = (st: string) => Object.entries(c).filter(([k]) => k.endsWith(`:${st}`)).reduce((a, [, v]) => a + (v as number), 0);
@@ -54,7 +53,7 @@ export function SummariesPanel({ channelId, guildId, open }: { channelId?: strin
         </ul>
       </div>
       <div className="split-right">
-        {sel ? <><div className="muted small">{path}</div><Markdown text={content} /></> : <div className="muted center">Select a finished period.</div>}
+        {sel ? <><Markdown text={content} /></> : <div className="muted center">Select a finished period.</div>}
       </div>
     </div>
   );

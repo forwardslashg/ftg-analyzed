@@ -6,9 +6,10 @@ import { SearchPanel } from "./components/SearchPanel";
 import { SettingsPanel } from "./components/SettingsPanel";
 import { StatsPanel } from "./components/StatsPanel";
 import { SummariesPanel } from "./components/SummariesPanel";
+import { MdCtxProvider } from "./mdctx";
 
 type Tab = "chat" | "search" | "analysis" | "summaries" | "stats";
-const TABS: [Tab, string][] = [["chat", "💬 Chat"], ["search", "🔎 Search"], ["analysis", "🧠 Analysis"], ["summaries", "📝 Summaries"], ["stats", "📊 Stats"]];
+const TABS: [Tab, string][] = [["chat", "💬 Chat"], ["search", "🔎 Search"], ["analysis", "🧠 Ask"], ["summaries", "📝 Summaries"], ["stats", "📊 Stats"]];
 
 export default function App() {
   const [guilds, setGuilds] = useState<Guild[]>([]);
@@ -23,6 +24,10 @@ export default function App() {
   const [openSum, setOpenSum] = useState<{ level: string; period: string } | null>(null);
   const [settings, setSettings] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  useEffect(() => {
+    const label = (TABS.find(([t]) => t === tab)?.[1] ?? "").replace(/^\S+\s/, "");
+    document.title = `${label} · Discord Analyzer (local)`;
+  }, [tab]);
 
   const reload = useCallback(() => {
     api.guilds().then((g) => {
@@ -64,6 +69,7 @@ export default function App() {
   }, [guild]);
 
   return (
+    <MdCtxProvider guilds={guilds}>
     <div className="app">
       <nav className="servers" aria-label="Servers">
         {guilds.map((g) => (
@@ -107,11 +113,12 @@ export default function App() {
         {!guilds.length && !err && <div className="empty">No chats imported yet. Run <code>./run.sh import /path/to/exports</code>, then reload.</div>}
         {tab === "chat" && cid && <MessageList channelId={cid} jumpTo={jump} loadRemote={loadRemote} onJump={(r) => jumpTo(r, cid)} />}
         {tab === "search" && <SearchPanel guilds={guilds} initial={{}} loadRemote={loadRemote} onJump={jumpTo} />}
-        {tab === "analysis" && <AskPanel key={cid} guilds={guilds} initial={filters} cloud={cloud} onJump={jumpTo} onOpenSummary={(ch, level, period) => { setCid(ch); setOpenSum({ level, period }); setTab("summaries"); }} />}
+        {tab === "analysis" && <AskPanel key={cid} guilds={guilds} initial={filters} openChannel={channel ? { id: channel.id, name: channel.name, dm: guild?.id === "0" } : undefined} cloud={cloud} onJump={jumpTo} onOpenSummary={(ch, level, period) => { setCid(ch); setOpenSum({ level, period }); setTab("summaries"); }} />}
         {tab === "summaries" && <SummariesPanel channelId={cid ?? undefined} guildId={gid ?? undefined} open={openSum} />}
         {tab === "stats" && <StatsPanel key={cid} guilds={guilds} initial={filters} cloud={cloud} />}
       </main>
       {settings && <SettingsPanel health={health} cloud={cloud} channel={channel} onChanged={reload} onClose={() => setSettings(false)} />}
     </div>
+    </MdCtxProvider>
   );
 }

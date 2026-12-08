@@ -37,3 +37,27 @@ describe("untrusted content renders inert", () => {
     expect(container.querySelector("a.embed-title")).toBeNull();
   });
 });
+
+describe("QA: citations, mentions and custom emoji", () => {
+  it("makes every citation a link, including [1, 2] and [1-3]", () => {
+    const clicked: number[] = [];
+    const { container } = render(<Markdown text="Alpha [1]. Beta [2][3]. Gamma [4, 5]. Delta [6-8]." ctx={{ onCite: (n) => clicked.push(n) }} />);
+    const btns = [...container.querySelectorAll("button.cite")];
+    expect(btns.map((b) => b.textContent)).toEqual(["[1]", "[2]", "[3]", "[4]", "[5]", "[6]", "[7]", "[8]"]);
+    (btns[6] as HTMLButtonElement).click();
+    expect(clicked).toEqual([7]);
+  });
+  it("renders mentions and channel links as names", () => {
+    const ctx = { mention: (id: string) => (id === "111" ? "Alice" : undefined), channel: (id: string) => (id === "333" ? "general" : undefined) };
+    const { container } = render(<Markdown text="hi <@111> <@!222> in <#333> <#444> @everyone <:pog:9>" ctx={ctx} />);
+    const t = container.textContent ?? "";
+    expect(t).toContain("@Alice");
+    expect(t).toContain("@unknown-user");
+    expect(t).toContain("#general");
+    expect(t).toContain("#unknown-channel");
+    expect(t).toContain("@everyone");
+    expect(t).not.toMatch(/<@/);
+    expect(container.querySelector("img")).toBeNull(); // custom emoji not stored locally: styled placeholder
+    expect(container.querySelector(".md-emoji")?.textContent).toBe(":pog:");
+  });
+});

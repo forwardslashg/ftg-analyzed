@@ -2,7 +2,28 @@
 // so React escapes everything; links are limited to http(s).
 import type { ReactNode } from "react";
 
-export type MdCtx = { mention?: (id: string) => string | undefined; onCite?: (n: number) => void };
+export type MdCtx = {
+  mention?: (id: string) => string | undefined;
+  channel?: (id: string) => string | undefined;
+  onCite?: (n: number) => void;
+  /** Render custom emoji <:name:id> as an image only when a local file exists. */
+  emojiUrl?: (id: string, animated: boolean) => string | undefined;
+};
+
+/// "[2]", "[1, 3]" or "[1-3]" -> one link button per source number.
+function citationButtons(t: string, ctx: MdCtx, key: string): ReactNode[] {
+  const inner = t.slice(1, -1);
+  const nums: number[] = [];
+  for (const part of inner.split(",")) {
+    const range = /^\s*(\d+)\s*[-–]\s*(\d+)\s*$/.exec(part);
+    if (range) {
+      const a = Number(range[1]), b = Number(range[2]);
+      if (b >= a && b - a < 50) for (let n = a; n <= b; n++) nums.push(n);
+    } else if (/^\s*\d+\s*$/.test(part)) nums.push(Number(part));
+  }
+  if (!ctx.onCite) return [t];
+  return nums.map((n, i) => <button key={`${key}-${i}`} className="cite" onClick={() => ctx.onCite!(n)}>[{n}]</button>);
+}
 
 const safeHref = (u: string) => (/^https?:\/\//i.test(u) ? u : undefined);
 
@@ -10,7 +31,7 @@ function inline(text: string, ctx: MdCtx, key: string): ReactNode[] {
   const out: ReactNode[] = [];
   // Order matters: code first, then the rest.
   const re =
-    /(`[^`\n]+`)|(\*\*[^*\n]+\*\*)|(__[^_\n]+__)|(\*[^*\n]+\*)|(_[^_\n]+_)|(~~[^~\n]+~~)|(\|\|[^|\n]+\|\|)|(<a?:\w+:\d+>)|(<@!?\d+>)|(<#\d+>)|(\[\d+\])|(\[[^\]\n]+\]\(https?:\/\/[^)\s]+\))|(https?:\/\/[^\s<]+[^\s<.,;:!?)\]'"])/g;
+    /(`[^`\n]+`)|(\*\*[^*\n]+\*\*)|(__[^_\n]+__)|(\*[^*\n]+\*)|(_[^_\n]+_)|(~~[^~\n]+~~)|(\|\|[^|\n]+\|\|)|(<a?:\w+:\d+>)|(<@!?&?\d+>)|(<#\d+>)|(@everyone|@here)|(\[\d+(?:\s*[,\-–]\s*\d+)*\])|(\[[^\]\n]+\]\(https?:\/\/[^)\s]+\))|(https?:\/\/[^\s<]+[^\s<.,;:!?)\]'"])/g;
   let last = 0;
   let m: RegExpExecArray | null;
   let i = 0;
@@ -24,19 +45,28 @@ function inline(text: string, ctx: MdCtx, key: string): ReactNode[] {
     else if (m[4] || m[5]) out.push(<em key={k}>{inline(t.slice(1, -1), ctx, k)}</em>);
     else if (m[6]) out.push(<s key={k}>{inline(t.slice(2, -2), ctx, k)}</s>);
     else if (m[7]) out.push(<Spoiler key={k}>{inline(t.slice(2, -2), ctx, k)}</Spoiler>);
-    else if (m[8]) out.push(<span key={k} className="md-emoji" title={t}>:{t.split(":")[1]}:</span>);
+    else if (m[8]) {
+      const em = /^<(a?):(\w+):(\d+)>$/.exec(t)!;
+      const url = ctx.emojiUrl?.(em[3], em[1] === "a");
+      out.push(url
+        ? <img key={k} className="md-emoji-img" src={url} alt={`:${em[2]}:`} title={`:${em[2]}:`} loading="lazy" />
+        : <span key={k} className="md-emoji" title="Custom emoji (image not stored locally)">:{em[2]}:</span>);
+    }
     else if (m[9]) {
       const id = t.replace(/[<@!>]/g, "");
-      out.push(<span key={k} className="md-mention">@{ctx.mention?.(id) ?? id}</span>);
-    } else if (m[10]) out.push(<span key={k} className="md-mention">#{t.replace(/[<#>]/g, "")}</span>);
-    else if (m[11]) {
-      const n = Number(t.slice(1, -1));
-      out.push(ctx.onCite ? <button key={k} className="cite" onClick={() => ctx.onCite!(n)}>[{n}]</button> : t);
-    } else if (m[12]) {
+      const role = t.startsWith("<@&");
+      out.push(<span key={k} className="md-mention">@{ctx.mention?.(id) ?? (role ? "role" : "unknown-user")}</span>);
+    } else if (m[10]) {
+      const id = t.replace(/[<#>]/g, "");
+      out.push(<span key={k} className="md-mention">#{ctx.channel?.(id) ?? "unknown-channel"}</span>);
+    } else if (m[11]) out.push(<span key={k} className="md-mention">{t}</span>);
+    else if (m[12]) {
+      out.push(...citationButtons(t, ctx, k));
+    } else if (m[13]) {
       const mm = /^\[([^\]]+)\]\((.+)\)$/.exec(t)!;
       const href = safeHref(mm[2]);
       out.push(href ? <a key={k} href={href} target="_blank" rel="noreferrer noopener">{mm[1]}</a> : mm[1]);
-    } else if (m[13]) {
+    } else if (m[14]) {
       const href = safeHref(t);
       out.push(href ? <a key={k} href={href} target="_blank" rel="noreferrer noopener">{t}</a> : t);
     }

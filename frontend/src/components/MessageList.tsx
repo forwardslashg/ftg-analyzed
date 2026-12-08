@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { api, displayName, fmtDate, fmtFull, fmtTime, type Message } from "../api";
+import { api, displayName, fmtDate, fmtDiscord, fmtFull, fmtTime, type Message } from "../api";
 import { Markdown } from "../markdown";
+import { useMdCtx } from "../mdctx";
 
 const GROUP_MS = 7 * 60 * 1000;
 
@@ -27,13 +28,14 @@ function Attachment({ a, m, idx, loadRemote }: { a: any; m: Message; idx: number
 }
 
 function Embed({ e }: { e: any }) {
+  const ctx = useMdCtx();
   const color = typeof e.color === "string" && /^#[0-9a-f]{6}$/i.test(e.color) ? e.color : "#4e5058";
   const href = typeof e.url === "string" && /^https?:\/\//.test(e.url) ? e.url : undefined;
   return (
     <div className="embed" style={{ borderLeftColor: color }}>
       {e.author?.name && <div className="embed-author">{String(e.author.name)}</div>}
       {e.title && (href ? <a className="embed-title" href={href} target="_blank" rel="noreferrer noopener">{String(e.title)}</a> : <div className="embed-title">{String(e.title)}</div>)}
-      {e.description && <div className="embed-desc"><Markdown text={String(e.description)} /></div>}
+      {e.description && <div className="embed-desc"><Markdown text={String(e.description)} ctx={ctx} /></div>}
       {Array.isArray(e.fields) && e.fields.map((f: any, i: number) => (
         <div key={i} className="embed-field"><b>{String(f.name ?? "")}</b><div>{String(f.value ?? "")}</div></div>
       ))}
@@ -44,27 +46,32 @@ function Embed({ e }: { e: any }) {
 
 export function MessageRow({ m, grouped, highlight, loadRemote, onJump }: { m: Message; grouped: boolean; highlight?: boolean; loadRemote: boolean; onJump?: (rowid: number) => void }) {
   const name = displayName(m.author);
+  const ctx = useMdCtx();
   return (
     <div className={`msg ${grouped ? "grouped" : ""} ${highlight ? "highlight" : ""}`} id={`m-${m.rowid}`} data-rowid={m.rowid}>
       {m.reply_to && (
         <div className="reply-bar" onClick={() => onJump?.(m.reply_to!.rowid)}>
-          <span className="reply-curve" /> <b>@{m.reply_to.author_name}</b> <span className="muted">{m.reply_to.content.slice(0, 120) || "(attachment)"}</span>
+          <span className="reply-curve" /> <b>@{m.reply_to.author_name}</b> <span className="muted reply-preview"><Markdown text={m.reply_to.content.slice(0, 120) || "(attachment)"} ctx={ctx} /></span>
         </div>
       )}
+      <div className="msg-toolbar" role="toolbar" aria-label="Message actions">
+        <button type="button" title="Copy text" onClick={() => navigator.clipboard?.writeText(m.content).catch(() => {})}>⧉</button>
+        {onJump && <button type="button" title="Jump to message" onClick={() => onJump(m.rowid)}>↪</button>}
+      </div>
       <div className="msg-main">
         <div className="msg-gutter">
-          {grouped ? <span className="hover-time">{fmtTime(m.ts)}</span> : <Avatar name={name} url={m.author.avatar_url} color={m.author.color} loadRemote={loadRemote} />}
+          {grouped ? <span className="hover-time" title={fmtFull(m.ts)}>{fmtTime(m.ts)}</span> : <Avatar name={name} url={m.author.avatar_url} color={m.author.color} loadRemote={loadRemote} />}
         </div>
         <div className="msg-body">
           {!grouped && (
             <div className="msg-head">
               <span className="author" style={{ color: m.author.color && /^#[0-9a-f]{6}$/i.test(m.author.color) ? m.author.color : undefined }}>{name}</span>
               {m.author.is_bot && <span className="bot-tag">BOT</span>}
-              <span className="ts" title={fmtFull(m.ts)}>{fmtDate(m.ts)} {fmtTime(m.ts)}</span>
+              <span className="ts" title={fmtFull(m.ts)}>{fmtDiscord(m.ts)}</span>
               {m.is_pinned && <span className="pin" title="Pinned">📌</span>}
             </div>
           )}
-          {m.content && <div className="content"><Markdown text={m.content} />{m.ts_edited ? <span className="edited" title={fmtFull(m.ts_edited)}> (edited)</span> : null}</div>}
+          {m.content && <div className="content"><Markdown text={m.content} ctx={ctx} />{m.ts_edited ? <span className="edited" title={fmtFull(m.ts_edited)}> (edited)</span> : null}</div>}
           {!m.content && m.kind && !["Default", "Reply"].includes(m.kind) && <div className="system muted">{m.kind}</div>}
           {m.attachments.map((a, i) => <Attachment key={i} a={a} m={m} idx={i} loadRemote={loadRemote} />)}
           {m.embeds.map((e, i) => <Embed key={i} e={e} />)}
@@ -72,7 +79,7 @@ export function MessageRow({ m, grouped, highlight, loadRemote, onJump }: { m: M
           {m.reactions.length > 0 && (
             <div className="reactions">
               {m.reactions.map((r: any, i: number) => (
-                <span key={i} className="reaction" title={String(r.emoji?.name ?? "")}>{r.emoji?.id ? `:${String(r.emoji?.name ?? "")}:` : String(r.emoji?.name ?? "")} <b>{Number(r.count) || 0}</b></span>
+                <span key={i} className="reaction" title={String(r.emoji?.name ?? "")}>{r.emoji?.id ? <span className="md-emoji" title="Custom emoji (image not stored locally)">:{String(r.emoji?.name ?? "")}:</span> : String(r.emoji?.name ?? "")} <b>{Number(r.count) || 0}</b></span>
               ))}
             </div>
           )}
