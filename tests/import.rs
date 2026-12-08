@@ -181,7 +181,56 @@ fn same_content_from_another_path_is_deduped() {
     assert_eq!(r[0].status, "duplicate", "{r:?}");
     assert_eq!(count(&db, "SELECT COUNT(*) FROM import_files"), 1);
     assert_eq!(count(&db, "SELECT COUNT(*) FROM messages"), 10);
-    // Both folders are media roots (the copy's folder may hold media files).
+    // Beatrice (round 2): the copy's folder is NOT a media root, because the
+    // duplicate imported nothing.
     let roots = import::media_roots(&db.conn().unwrap()).unwrap();
-    assert_eq!(roots.len(), 2, "{roots:?}");
+    assert_eq!(roots.len(), 1, "{roots:?}");
+    assert!(roots[0].ends_with("a"), "{roots:?}");
+}
+
+/// Round 2 QA: rows imported before content hashing have content_sha256 NULL,
+/// so a copy at another path was imported again. The lazy backfill hashes
+/// legacy rows whose file still exists, and an "unchanged" re-import of the
+/// same path fills in its own hash.
+#[test]
+fn legacy_rows_without_content_hash_are_backfilled_for_dedupe() {
+    let (d, _cfg, db) = setup();
+    let a = d.path().join("a");
+    let b = d.path().join("b");
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    std::fs::copy(fixtures().join("tiny.json"), a.join("tiny.json")).unwrap();
+    import_paths(&db, &[a.clone()]);
+    // Simulate a pre-hash database.
+    db.conn().unwrap().execute("UPDATE import_files SET content_sha256=NULL", []).unwrap();
+    std::fs::copy(fixtures().join("tiny.json"), b.join("copy-of-tiny.json")).unwrap();
+    let r = import_paths(&db, &[b]);
+    assert_eq!(r[0].status, "duplicate", "{r:?}");
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM import_files"), 1);
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM import_files WHERE content_sha256 IS NULL"), 0, "legacy row backfilled");
+
+    // Same path re-imported unchanged: its hash is filled in too.
+    db.conn().unwrap().execute("UPDATE import_files SET content_sha256=NULL", []).unwrap();
+    let r = import_paths(&db, &[a]);
+    assert_eq!(r[0].status, "unchanged", "{r:?}");
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM import_files WHERE content_sha256 IS NULL"), 0);
+}
+
+/// A legacy row whose original file is gone can't be hashed; importing the
+/// copy must still work (no crash), and is treated as a new file.
+#[test]
+fn legacy_row_with_missing_file_is_skipped_by_backfill() {
+    let (d, _cfg, db) = setup();
+    let a = d.path().join("a");
+    let b = d.path().join("b");
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    std::fs::copy(fixtures().join("tiny.json"), a.join("tiny.json")).unwrap();
+    import_paths(&db, &[a.clone()]);
+    db.conn().unwrap().execute("UPDATE import_files SET content_sha256=NULL", []).unwrap();
+    std::fs::remove_file(a.join("tiny.json")).unwrap();
+    std::fs::copy(fixtures().join("tiny.json"), b.join("copy-of-tiny.json")).unwrap();
+    let r = import_paths(&db, &[b]);
+    assert_eq!(r[0].status, "imported", "{r:?}");
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM messages"), 10, "message upserts stay idempotent");
 }

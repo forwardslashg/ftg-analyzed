@@ -155,10 +155,18 @@ pub fn content_sha256(path: &Path) -> Result<String> {
 
 /// Media roots recorded for successful imports (canonical folders).
 pub fn media_roots(c: &rusqlite::Connection) -> Result<Vec<PathBuf>> {
+    media_roots_for_channel(c, None)
+}
+
+/// Media roots recorded for successful imports, optionally only those of one
+/// channel. `/api/media` checks an attachment against the roots of the import
+/// that brought in its own channel, not the union of all roots.
+pub fn media_roots_for_channel(c: &rusqlite::Connection, channel: Option<&str>) -> Result<Vec<PathBuf>> {
     let mut st = c.prepare(
-        "SELECT DISTINCT r.root FROM import_roots r JOIN import_files f ON f.path=r.path WHERE f.status='done'",
+        "SELECT DISTINCT r.root FROM import_roots r JOIN import_files f ON f.path=r.path
+         WHERE f.status='done' AND (?1 IS NULL OR f.channel_id=?1)",
     )?;
-    let v = st.query_map([], |r| r.get::<_, String>(0))?.filter_map(|r| r.ok()).map(PathBuf::from).collect();
+    let v = st.query_map([channel], |r| r.get::<_, String>(0))?.filter_map(|r| r.ok()).map(PathBuf::from).collect();
     Ok(v)
 }
 
@@ -185,6 +193,10 @@ pub fn import_file_rooted(db: &Db, path: &Path, root: Option<&Path>, opts: &Impo
         })
         .optional()?;
     let sha = content_sha256(&abs)?;
+    // Rows imported before content hashing have content_sha256 NULL. Fill them
+    // in (lazy backfill) when the original file still exists at its recorded
+    // path and has the same size, so copies of old imports are detected too.
+    backfill_legacy_hashes(&conn, size)?;
     // Same content already imported (possibly from another path, or same path
     // with a new mtime): don't import again and don't add another row.
     if !opts.force {
@@ -196,7 +208,8 @@ pub fn import_file_rooted(db: &Db, path: &Path, root: Option<&Path>, opts: &Impo
             )
             .optional()?;
         if let Some((orig, done)) = dup {
-            conn.execute("INSERT OR IGNORE INTO import_roots(path, root) VALUES(?1, ?2)", rusqlite::params![orig, root.to_string_lossy()])?;
+            // Beatrice (round 2): a duplicate imported nothing, so its folder
+            // must not become a media root.
             let status = if orig == key { "unchanged" } else { "duplicate" };
             return Ok(FileReport { path: key, status: status.into(), messages: done as u64, ..Default::default() });
         }
@@ -206,6 +219,7 @@ pub fn import_file_rooted(db: &Db, path: &Path, root: Option<&Path>, opts: &Impo
         if !opts.force && pfp == &fp {
             if status == "done" {
                 record_root(&conn, &key, &root)?;
+                conn.execute("UPDATE import_files SET content_sha256=?2 WHERE path=?1 AND content_sha256 IS NULL", rusqlite::params![key, sha])?;
                 return Ok(FileReport { path: key, status: "unchanged".into(), messages: *done as u64, ..Default::default() });
             }
             resume_from = *done as u64;
@@ -233,6 +247,35 @@ pub fn import_file_rooted(db: &Db, path: &Path, root: Option<&Path>, opts: &Impo
         rusqlite::params![key, n as i64, channel, now_ms()],
     )?;
     Ok(FileReport { path: key, status: "imported".into(), messages: n, skipped_resume: resume_from, error: None })
+}
+
+/// Fill content_sha256 for finished imports recorded before hashing existed.
+/// Only files that still exist at their recorded path with the same size are
+/// hashed; missing or changed files stay NULL (they can't be compared).
+fn backfill_legacy_hashes(conn: &rusqlite::Connection, incoming_size: u64) -> Result<usize> {
+    let rows: Vec<(String, String)> = conn
+        .prepare("SELECT path, fingerprint FROM import_files WHERE content_sha256 IS NULL AND status='done'")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut n = 0;
+    for (path, fp) in rows {
+        let recorded_size = fp.split(':').next().and_then(|s| s.parse::<u64>().ok());
+        // A copy has the same size; skip legacy files of other sizes.
+        if recorded_size != Some(incoming_size) {
+            continue;
+        }
+        let p = Path::new(&path);
+        match std::fs::metadata(p) {
+            Ok(m) if m.is_file() && m.len() == incoming_size => {
+                if let Ok(sha) = content_sha256(p) {
+                    conn.execute("UPDATE import_files SET content_sha256=?2 WHERE path=?1", rusqlite::params![path, sha])?;
+                    n += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(n)
 }
 
 fn record_root(c: &rusqlite::Connection, path: &str, root: &Path) -> Result<()> {
