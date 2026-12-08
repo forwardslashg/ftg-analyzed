@@ -211,7 +211,7 @@ pub fn backfill_message_import_path(c: &Connection) -> Result<()> {
 /// Legacy messages without provenance fall back to the roots of the
 /// successful imports of their channel.
 pub fn media_roots_for_message(c: &Connection, import_path: Option<&str>, channel: &str) -> Result<Vec<PathBuf>> {
-    if let Some(p) = import_path {
+    if let Some(p) = import_path.filter(|p| !p.is_empty()) {
         let v: Vec<PathBuf> = c
             .prepare(
                 "SELECT DISTINCT r.root FROM import_roots r JOIN import_files f ON f.path=r.path
@@ -222,6 +222,17 @@ pub fn media_roots_for_message(c: &Connection, import_path: Option<&str>, channe
             .map(PathBuf::from)
             .collect();
         return Ok(v);
+    }
+    // Round 6 (Beatrice): with no provenance and several successful imports of
+    // this channel, the writing import is unknown and one of them may be a
+    // spoof: serve no local media. A single import is unambiguous.
+    let n: i64 = c.query_row(
+        "SELECT COUNT(*) FROM import_files WHERE status='done' AND channel_id=?1",
+        [channel],
+        |r| r.get(0),
+    )?;
+    if n > 1 {
+        return Ok(vec![]);
     }
     crate::import::media_roots_for_channel(c, Some(channel))
 }

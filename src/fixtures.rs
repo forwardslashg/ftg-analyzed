@@ -36,7 +36,8 @@ pub const PEOPLE: &[(&str, &str, &str)] = &[
     ("100000000000000003", "cobalt", "Cobalt"),
     ("100000000000000004", "dune", "Dune"),
     ("100000000000000005", "ember", "Ember"),
-    ("100000000000000006", "fable", "Fable"),
+    // Round 6: (id >> 22) % 6 = 5 (pink), so the no-avatar fallback is visible.
+    ("100000000020971526", "fable", "Fable"),
 ];
 
 const TOPICS: &[&[&str]] = &[
@@ -98,8 +99,18 @@ pub fn author_json(i: usize) -> serde_json::Value {
         "color": (["#E91E63", "#3498DB", "#2ECC71", "#F1C40F", "#9B59B6", "#E67E22"][i % 6]),
         "isBot": false,
         "roles": roles_json(i % PEOPLE.len()),
-        "avatarUrl": format!("https://cdn.discordapp.com/embed/avatars/{}.png", i % 5)
+        "avatarUrl": format!("https://cdn.discordapp.com/embed/avatars/{}.png", i % 6)
     })
+}
+
+/// Round 6: fable has no avatar URL at all, so the UI falls back to
+/// Discord's (user_id >> 22) % 6 rule.
+fn author_json_for(i: usize) -> serde_json::Value {
+    let mut a = author_json(i);
+    if i % PEOPLE.len() == 5 {
+        a.as_object_mut().unwrap().remove("avatarUrl");
+    }
+    a
 }
 
 /// Round 5: a couple of extra roles so the member list groups by role.
@@ -207,7 +218,7 @@ pub fn generate(path: &Path, o: &GenOptions) -> Result<(u64, u64)> {
             "callEndedTimestamp": null,
             "isPinned": rng.chance(1),
             "content": content,
-            "author": author_json(ai),
+            "author": author_json_for(ai),
             "attachments": attachments,
             "embeds": embeds,
             "stickers": [],
@@ -261,7 +272,7 @@ pub fn generate(path: &Path, o: &GenOptions) -> Result<(u64, u64)> {
                 "callEndedTimestamp": null,
                 "isPinned": false,
                 "content": content,
-                "author": author_json(i % people),
+                "author": author_json_for(i % people),
                 "attachments": [], "embeds": [], "stickers": [], "reactions": [], "mentions": [], "inlineEmojis": []
             });
             out(&mut w, &mut bytes, &serde_json::to_string(&m)?)?;

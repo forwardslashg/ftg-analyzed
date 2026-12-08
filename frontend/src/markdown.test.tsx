@@ -44,16 +44,10 @@ describe("QA: citations, mentions and custom emoji", () => {
     const { container } = render(<Markdown text="Alpha [1]. Beta [2][3]. Gamma [4, 5]. Delta [6-8]." ctx={{ onCite: (n) => clicked.push(n) }} />);
     const btns = [...container.querySelectorAll("button.cite")];
     expect(btns.map((b) => b.textContent)).toEqual(["1", "2", "3", "4", "5", "6", "7", "8"]);
-    // The original citation text is kept as written; a range's middle numbers
-    // sit in a closed <details> behind the dash and are clickable once opened.
-    const written = [...container.querySelectorAll(".cite-group")].map((g) => {
-      const c = g.cloneNode(true) as HTMLElement;
-      c.querySelectorAll(".cite-range-more").forEach((e) => e.remove());
-      return c.textContent;
-    });
-    expect(written).toEqual(["[1]", "[2]", "[3]", "[4, 5]", "[6-8]"]);
-    const mid = container.querySelector("details.cite-range button") as HTMLButtonElement;
-    mid.click();
+    // Lists keep their text; a range "[6-8]" is shown as "[6, 7, 8]".
+    expect([...container.querySelectorAll(".cite-group")].map((g) => g.textContent)).toEqual(["[1]", "[2]", "[3]", "[4, 5]", "[6, 7, 8]"]);
+    expect(container.querySelector("details")).toBeNull();
+    (btns[6] as HTMLButtonElement).click();
     expect(clicked).toEqual([7]);
     (btns[5] as HTMLButtonElement).click();
     expect(clicked).toEqual([7, 6]);

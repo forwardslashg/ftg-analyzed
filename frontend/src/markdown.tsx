@@ -14,10 +14,8 @@ const citeBtn = (label: string, n: number, ctx: MdCtx, key: string) => (
   <button key={key} className="cite cite-num" onClick={() => ctx.onCite!(n)}>{label}</button>
 );
 
-/// "[2]", "[1, 2]" or "[1-3]" keep their original text; each written number
-/// is its own clickable citation button. Inside a range "[a-b]" the dash is
-/// a <details> toggle that reveals the middle numbers (2 … b-1), each
-/// clickable too, so "[1-3]" can reach source 2 without changing the text.
+/// "[2]" and "[1, 2]" keep their original text; a range "[a-b]" is rendered
+/// as a list "[a, …, b]". Every number is its own clickable citation button.
 function citationButtons(t: string, ctx: MdCtx, key: string): ReactNode[] {
   if (!ctx.onCite) return [t];
   const inner = t.slice(1, -1);
@@ -32,25 +30,16 @@ function citationButtons(t: string, ctx: MdCtx, key: string): ReactNode[] {
       const endTok = toks[i + 2];
       if (/^\s*[-–]\s*$/.test(sep) && endTok && /^\d+$/.test(endTok)) {
         const a = Number(tok), b = Number(endTok);
-        parts.push(citeBtn(tok, a, ctx, `${key}-${k++}`));
-        const middle: ReactNode[] = [];
-        if (b > a + 1 && b - a < 50) {
-          for (let n = a + 1; n < b; n++) {
-            if (middle.length) middle.push(", ");
-            middle.push(citeBtn(String(n), n, ctx, `${key}-${k++}`));
+        if (b >= a && b - a < 50) {
+          for (let n = a; n <= b; n++) {
+            if (n > a) parts.push(", ");
+            parts.push(citeBtn(String(n), n, ctx, `${key}-${k++}`));
           }
-        }
-        if (middle.length) {
-          parts.push(
-            <details key={`${key}-${k++}`} className="cite-range">
-              <summary title="Show the sources in this range">{sep}</summary>
-              <span className="cite-range-more">{middle}</span>
-            </details>,
-          );
         } else {
+          parts.push(citeBtn(tok, a, ctx, `${key}-${k++}`));
           parts.push(sep);
+          parts.push(citeBtn(endTok, b, ctx, `${key}-${k++}`));
         }
-        parts.push(citeBtn(endTok, b, ctx, `${key}-${k++}`));
         i += 3;
         continue;
       }

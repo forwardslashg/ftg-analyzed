@@ -31,3 +31,10 @@ describe("Round 5", () => {
     expect([...container.querySelectorAll(".member-group")].map((e) => e.textContent)).toEqual(["ADMIN — 1", "MODERATOR — 1", "MEMBER — 2"]);
   });
 });
+
+describe("Round 6", () => {
+  it("no avatar URL: falls back to (user_id >> 22) % 6 (fable -> pink)", () => {
+    const { container } = render(<Avatar name="Fable" userId="100000000020971526" loadRemote={false} />);
+    expect((container.firstChild as HTMLElement).style.background).toContain("rgb(235, 69, 158)");
+  });
+});

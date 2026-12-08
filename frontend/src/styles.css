@@ -157,8 +157,3 @@ button.linklike { background: none; border: none; color: var(--accent, #8ea1ff);
 /* No stray gap under a message that ends with a code block or list item. */
 .md-pre:last-child { margin-bottom: 0; }
 .content .md > .md-pre + .md-line:empty { display: none; }
-.cite-range { display: inline; }
-.cite-range > summary { display: inline; cursor: pointer; list-style: none; }
-.cite-range > summary::-webkit-details-marker { display: none; }
-.cite-range-more::before { content: " ("; }
-.cite-range-more::after { content: ")"; }

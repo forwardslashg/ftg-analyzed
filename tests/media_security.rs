@@ -514,11 +514,49 @@ async fn legacy_spoof_in_multi_import_channel_is_refused() {
     let base = spawn(cfg, db.clone()).await;
     let r = reqwest::get(format!("{base}/api/media/{j1}/0")).await.unwrap();
     assert_eq!(r.status(), 404, "legacy spoofed localPath must be refused");
-    // The legitimate legacy attachment (localPath = its own url in jan) still works.
+    // Round 6: even the legitimate legacy attachment is refused while the
+    // channel has several successful imports and the message has no provenance.
     let j1b = set_msg_local_path(&db, "j1", &jan.join("pic.png"));
     let r = reqwest::get(format!("{base}/api/media/{j1b}/0")).await.unwrap();
+    assert_eq!(r.status(), 404, "legacy + multi-import channel: no local media");
+}
+
+/// Round 6: a legacy message (NULL import_path) whose channel has exactly one
+/// successful import is still served from that import's root.
+#[tokio::test]
+async fn legacy_message_with_single_import_channel_is_served() {
+    let (d, cfg, db) = setup();
+    let root = d.path().join("exports");
+    export(&root.join("a.json"), "840", json!([{"url": "a_files/pic.png", "fileName": "pic.png"}]));
+    std::fs::create_dir_all(root.join("a_files")).unwrap();
+    png(&root.join("a_files/pic.png"), b"inside");
+    import_paths(&db, std::slice::from_ref(&root));
+    db.conn().unwrap().execute("UPDATE messages SET import_path=NULL", []).unwrap();
+    let base = spawn(cfg, db.clone()).await;
+    let r = reqwest::get(format!("{base}/api/media/{}/0", rowid_for(&db, "840"))).await.unwrap();
     assert_eq!(r.status(), 200);
-    assert!(r.bytes().await.unwrap().ends_with(b"JAN"));
+}
+
+/// Round 6: a legacy message (NULL import_path) that already existed is not
+/// given provenance by a later import that reuses its message id.
+#[test]
+fn later_import_does_not_fill_legacy_null_import_path() {
+    let (d, _cfg, db) = setup();
+    let jan = d.path().join("jan-export");
+    let home = d.path().join("home");
+    let doc = |path: &Path, content: &str| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, json!({"guild": {"id": "70", "name": "G"}, "channel": {"id": "820", "name": "c"}, "messages": [
+            {"id": "j1", "timestamp": "2024-01-01T00:00:00+00:00", "author": {"id": "1", "name": "ann"}, "content": content}]}).to_string()).unwrap();
+    };
+    doc(&jan.join("a.json"), "original");
+    doc(&home.join("b.json"), "crafted");
+    import_paths(&db, std::slice::from_ref(&jan));
+    db.conn().unwrap().execute("UPDATE messages SET import_path=NULL WHERE id='j1'", []).unwrap();
+    let r = import_paths(&db, std::slice::from_ref(&home));
+    assert_eq!(r[0].status, "imported", "{r:?}");
+    let after: Option<String> = db.conn().unwrap().query_row("SELECT import_path FROM messages WHERE id='j1'", [], |r| r.get(0)).unwrap();
+    assert_eq!(after, None, "legacy NULL provenance must stay NULL");
 }
 
 /// Beatrice (round 3, a): importing an export that reuses an existing message
