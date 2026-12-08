@@ -46,21 +46,37 @@ pub struct AppState {
     pub summ: Summarizer,
 }
 
-pub struct ApiError(StatusCode, String);
+pub struct ApiError {
+    status: StatusCode,
+    msg: String,
+    extra: Option<Value>,
+}
+
+impl ApiError {
+    fn new(status: StatusCode, msg: impl Into<String>) -> Self {
+        Self { status, msg: msg.into(), extra: None }
+    }
+}
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.0, Json(json!({"error": self.1}))).into_response()
+        let mut body = json!({"error": self.msg});
+        if let (Some(b), Some(extra)) = (body.as_object_mut(), self.extra.as_ref().and_then(|v| v.as_object())) {
+            for (k, v) in extra {
+                b.insert(k.clone(), v.clone());
+            }
+        }
+        (self.status, Json(body)).into_response()
     }
 }
 impl From<anyhow::Error> for ApiError {
     fn from(e: anyhow::Error) -> Self {
-        ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))
+        ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))
     }
 }
 impl From<rusqlite::Error> for ApiError {
     fn from(e: rusqlite::Error) -> Self {
-        ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+        ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
     }
 }
 impl From<LlmError> for ApiError {
@@ -70,7 +86,7 @@ impl From<LlmError> for ApiError {
             LlmError::UnknownProvider(_) => StatusCode::BAD_REQUEST,
             LlmError::Request(_) => StatusCode::BAD_GATEWAY,
         };
-        ApiError(code, e.to_string())
+        ApiError::new(code, e.to_string())
     }
 }
 impl From<AskError> for ApiError {
@@ -86,8 +102,13 @@ impl From<AskError> for ApiError {
 
 fn friendly_rejection(kind: &str, detail: &str) -> ApiError {
     // Raw serde text ("invalid type: string ...") is not useful to people.
-    let detail = detail.replace("Failed to deserialize query string: ", "").replace("Failed to deserialize the JSON body into the target type: ", "");
-    ApiError(StatusCode::BAD_REQUEST, format!("Could not read the {kind}: {detail}. Check the filter values (dates are sent as milliseconds, yes/no flags as true/false)."))
+    let mut detail = detail.replace("Failed to deserialize query string: ", "").replace("Failed to deserialize the JSON body into the target type: ", "");
+    // "limit: invalid digit found in string" -> "limit: expected a number"
+    if let Some((field, _)) = detail.split_once(": invalid digit found in string") {
+        detail = format!("{field}: expected a number");
+    }
+    detail = detail.replace("invalid digit found in string", "expected a number");
+    ApiError::new(StatusCode::BAD_REQUEST, format!("Could not read the {kind}: {detail}. Check the filter values (dates are sent as milliseconds, yes/no flags as true/false)."))
 }
 
 /// `Query` that reports errors as JSON `{error}` with a readable message.
@@ -121,7 +142,7 @@ where
                 let status = e.status();
                 let mut err = friendly_rejection("request body", &e.body_text());
                 if status == StatusCode::PAYLOAD_TOO_LARGE || status == StatusCode::UNSUPPORTED_MEDIA_TYPE {
-                    err.0 = status;
+                    err.status = status;
                 }
                 Err(err)
             }
@@ -132,7 +153,7 @@ where
 type R<T> = Result<Json<T>, ApiError>;
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> anyhow::Result<T> + Send + 'static) -> Result<T, ApiError> {
-    tokio::task::spawn_blocking(f).await.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?.map_err(Into::into)
+    tokio::task::spawn_blocking(f).await.map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?.map_err(Into::into)
 }
 
 pub fn router(st: AppState) -> Router {
@@ -142,7 +163,7 @@ pub fn router(st: AppState) -> Router {
         .route("/guilds", get(guilds))
         .route("/channels/{id}/messages", get(messages))
         .route("/channels/{id}", axum::routing::delete(delete_channel))
-        .route("/messages/{rowid}", get(message_ctx))
+        .route("/messages/{rowid}", get(message_ctx_raw))
         .route("/authors", get(authors))
         .route("/search", get(search_h))
         .route("/stats", get(stats_h))
@@ -161,7 +182,8 @@ pub fn router(st: AppState) -> Router {
         .route("/imports", get(imports))
         .route("/media/{rowid}/{idx}", get(media))
         .route("/settings", get(settings_get).post(settings_set))
-        .route("/cloud/models", get(cloud_models));
+        .route("/cloud/models", get(cloud_models))
+        .route("/qdrant/prune", get(prune_preview).post(prune_apply));
     let index = dist.join("index.html");
     let dist_for_guard = dist.clone();
     let load_remote = st.cfg().media.load_remote;
@@ -334,6 +356,13 @@ async fn guilds(State(s): State<AppState>) -> R<Value> {
 async fn messages(State(s): State<AppState>, Path(id): Path<String>, Qs(q): Qs<PageQuery>) -> R<Value> {
     let db = s.db.clone();
     Ok(Json(blocking(move || Ok(json!(channel_page(&db.conn()?, &id, &q)?))).await?))
+}
+
+/// Path segment parsed by hand so `/api/messages/abc` gets a JSON error
+/// instead of axum's plain-text rejection.
+async fn message_ctx_raw(State(s): State<AppState>, Path(raw): Path<String>) -> R<Value> {
+    let rowid: i64 = raw.trim().parse().map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, format!("Message id must be a number, got {raw:?}.")))?;
+    message_ctx(State(s), Path(rowid)).await
 }
 
 async fn message_ctx(State(s): State<AppState>, Path(rowid): Path<i64>) -> R<Value> {
@@ -548,6 +577,26 @@ async fn embed_start(State(s): State<AppState>, body: Option<Json<EmbedStart>>) 
     Ok(Json(json!({"started": true})))
 }
 
+async fn prune_preview(State(s): State<AppState>) -> R<Value> {
+    Ok(Json(json!(crate::admin::prune_collections(&s.cfg(), false).await?)))
+}
+
+#[derive(Deserialize, Default)]
+struct PruneReq {
+    #[serde(default)]
+    confirm: bool,
+}
+async fn prune_apply(State(s): State<AppState>, Js(b): Js<PruneReq>) -> R<Value> {
+    if !b.confirm {
+        return Err(ApiError {
+            status: StatusCode::CONFLICT,
+            msg: "Dropping unused Qdrant collections needs confirm=true.".into(),
+            extra: Some(json!({"code": "needs_confirm"})),
+        });
+    }
+    Ok(Json(json!(crate::admin::prune_collections(&s.cfg(), true).await?)))
+}
+
 async fn settings_get(State(s): State<AppState>) -> R<Value> {
     let db = s.db.clone();
     let base = s.base.clone();
@@ -569,7 +618,16 @@ async fn settings_set(State(s): State<AppState>, Js(p): Js<crate::settings::Sett
     .map_err(|e| anyhow::anyhow!("task failed: {e}"))?
     {
         Ok(v) => Ok(Json(v)),
-        Err(e) => Err(ApiError(StatusCode::BAD_REQUEST, format!("{e:#}"))),
+        Err(e) => {
+            if let Some(n) = e.downcast_ref::<crate::settings::NeedsRebuild>() {
+                return Err(ApiError {
+                    status: StatusCode::CONFLICT,
+                    msg: format!("{n}"),
+                    extra: Some(json!({"code": "needs_rebuild", "timezone": n.target, "summaries_timezone": n.planned, "day_groups_changed": n.day_groups_changed})),
+                });
+            }
+            Err(ApiError::new(StatusCode::BAD_REQUEST, format!("{e:#}")))
+        }
     }
 }
 
@@ -589,7 +647,7 @@ async fn cloud_models(State(s): State<AppState>, Qs(q): Qs<CatalogQ>) -> R<Value
     let cfg = s.cfg();
     let provider = q.provider.clone().unwrap_or_else(|| cfg.cloud.default_provider.clone());
     if !cfg.cloud.providers.contains_key(&provider) {
-        return Err(ApiError(StatusCode::BAD_REQUEST, format!("Unknown cloud provider {provider:?}")));
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, format!("Unknown cloud provider {provider:?}")));
     }
     let cached = crate::llm::catalog::read_cache(&cfg, &provider);
     let refresh = q.refresh.unwrap_or(false);
@@ -678,7 +736,8 @@ async fn media(State(s): State<AppState>, Path((rowid, idx)): Path<(i64, usize)>
     let db = s.db.clone();
     let (bytes, mime) = blocking(move || {
         let c = db.conn()?;
-        let att: Option<String> = c.query_row("SELECT attachments_json FROM messages WHERE rowid=?1", [rowid], |r| r.get(0))?;
+        let (att, channel): (Option<String>, String) =
+            c.query_row("SELECT attachments_json, channel_id FROM messages WHERE rowid=?1", [rowid], |r| Ok((r.get(0)?, r.get(1)?)))?;
         let v: Vec<Value> = att.and_then(|a| serde_json::from_str(&a).ok()).unwrap_or_default();
         let a = v.get(idx).ok_or_else(|| anyhow::anyhow!("no local file"))?;
         let url = a.get("url").and_then(|u| u.as_str()).unwrap_or("").trim().to_ascii_lowercase();
@@ -687,7 +746,7 @@ async fn media(State(s): State<AppState>, Path((rowid, idx)): Path<(i64, usize)>
         }
         let p = a.get("localPath").and_then(|p| p.as_str()).ok_or_else(|| anyhow::anyhow!("no local file"))?;
         let p = std::fs::canonicalize(p)?;
-        let roots = crate::import::media_roots(&c)?;
+        let roots = crate::import::media_roots_for_channel(&c, Some(&channel))?;
         let inside = roots.iter().filter_map(|r| std::fs::canonicalize(r).ok()).any(|r| p.starts_with(&r));
         if !inside {
             anyhow::bail!("path outside imported export folders");
@@ -700,7 +759,7 @@ async fn media(State(s): State<AppState>, Path((rowid, idx)): Path<(i64, usize)>
         Ok((std::fs::read(&p)?, mime))
     })
     .await
-    .map_err(|e| ApiError(StatusCode::NOT_FOUND, e.1))?;
+    .map_err(|e| ApiError::new(StatusCode::NOT_FOUND, e.msg))?;
     Ok((
         [
             (header::CONTENT_TYPE, mime),

@@ -113,6 +113,15 @@ fn migrate(c: &Connection) -> Result<()> {
            path TEXT NOT NULL, root TEXT NOT NULL, PRIMARY KEY(path, root));
          CREATE INDEX IF NOT EXISTS idx_import_sha ON import_files(content_sha256);",
     )?;
+    // Backfill import_roots from the root each successful import recorded
+    // (import_files.root). Rows from drafts that never recorded a root stay
+    // without one: media fails closed (404) until that export is imported
+    // again, which records its root.
+    c.execute(
+        "INSERT OR IGNORE INTO import_roots(path, root)
+         SELECT path, root FROM import_files WHERE status='done' AND root IS NOT NULL AND root<>''",
+        [],
+    )?;
     c.execute(
         "INSERT INTO meta(key,value) VALUES('schema_version',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         [SCHEMA_VERSION.to_string()],
@@ -197,7 +206,7 @@ pub mod lenient {
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Num {
-        I(i64),
+        I(#[allow(dead_code)] i64),
         F(f64),
         S(String),
     }
@@ -218,19 +227,18 @@ pub mod lenient {
     enum Bool {
         B(bool),
         S(String),
-        I(i64),
+        I(#[allow(dead_code)] i64),
     }
 
     pub fn opt_bool<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
         match Option::<Bool>::deserialize(d)? {
             None => Ok(None),
             Some(Bool::B(b)) => Ok(Some(b)),
-            Some(Bool::I(i)) if i == 0 || i == 1 => Ok(Some(i == 1)),
-            Some(Bool::I(i)) => Err(serde::de::Error::custom(format!("expected true or false, got {i}"))),
+            Some(Bool::I(_)) => Err(serde::de::Error::custom("expected true or false")),
             Some(Bool::S(s)) => match s.trim().to_ascii_lowercase().as_str() {
                 "" => Ok(None),
-                "true" | "1" | "yes" | "on" => Ok(Some(true)),
-                "false" | "0" | "no" | "off" => Ok(Some(false)),
+                "true" => Ok(Some(true)),
+                "false" => Ok(Some(false)),
                 _ => Err(serde::de::Error::custom(format!("expected true or false, got {s:?}"))),
             },
         }

@@ -157,3 +157,132 @@ async fn non_media_files_are_not_served() {
     let r = reqwest::get(format!("{base}/api/media/{}/0", rowid_for(&db, "705"))).await.unwrap();
     assert_eq!(r.status(), 404);
 }
+
+/// Simulate an old database that stored an export-supplied localPath.
+fn set_local_path(db: &discord_analyzer::db::Db, channel: &str, local: &Path) {
+    let c = db.conn().unwrap();
+    let att: String = c.query_row("SELECT attachments_json FROM messages WHERE channel_id=?1", [channel], |r| r.get(0)).unwrap();
+    let mut v: serde_json::Value = serde_json::from_str(&att).unwrap();
+    v[0]["localPath"] = json!(local.to_string_lossy());
+    c.execute("UPDATE messages SET attachments_json=?2 WHERE channel_id=?1", rusqlite::params![channel, v.to_string()]).unwrap();
+}
+
+#[tokio::test]
+async fn duplicate_import_from_another_folder_does_not_add_a_media_root() {
+    let (d, cfg, db) = setup();
+    let exports = d.path().join("exports");
+    let home = d.path().join("home");
+    export(&exports.join("a.json"), "710", json!([{"url": "a_files/pic.png", "fileName": "pic.png"}]));
+    import_paths(&db, std::slice::from_ref(&exports));
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::copy(exports.join("a.json"), home.join("copy.json")).unwrap();
+    png(&home.join("private.png"), b"PRIVATE-HOME");
+    let r = import_paths(&db, std::slice::from_ref(&home));
+    assert_eq!(r[0].status, "duplicate", "{r:?}");
+    let roots = import::media_roots(&db.conn().unwrap()).unwrap();
+    assert!(roots.iter().all(|r| !r.ends_with("home")), "{roots:?}");
+    set_local_path(&db, "710", &home.join("private.png"));
+    let base = spawn(cfg, db.clone()).await;
+    let r = reqwest::get(format!("{base}/api/media/{}/0", rowid_for(&db, "710"))).await.unwrap();
+    assert_eq!(r.status(), 404);
+
+    // Same, but the original row is a legacy row without a content hash: the
+    // lazy backfill detects the duplicate, and still adds no root.
+    db.conn().unwrap().execute("UPDATE import_files SET content_sha256=NULL", []).unwrap();
+    let home2 = d.path().join("home2");
+    std::fs::create_dir_all(&home2).unwrap();
+    std::fs::copy(exports.join("a.json"), home2.join("copy.json")).unwrap();
+    png(&home2.join("private.png"), b"PRIVATE-HOME2");
+    let r = import_paths(&db, std::slice::from_ref(&home2));
+    assert_eq!(r[0].status, "duplicate", "{r:?}");
+    let roots = import::media_roots(&db.conn().unwrap()).unwrap();
+    assert!(roots.iter().all(|r| !r.ends_with("home2") && !r.ends_with("home")), "{roots:?}");
+    set_local_path(&db, "710", &home2.join("private.png"));
+    let r = reqwest::get(format!("{base}/api/media/{}/0", rowid_for(&db, "710"))).await.unwrap();
+    assert_eq!(r.status(), 404);
+}
+
+/// A root recorded for another channel's import must not let that channel's
+/// folder serve media for this message.
+#[tokio::test]
+async fn media_is_checked_against_its_own_channels_import_root() {
+    let (d, cfg, db) = setup();
+    let a = d.path().join("a-exports");
+    let b = d.path().join("b-exports");
+    export(&a.join("a.json"), "720", json!([{"url": "x.png", "fileName": "x.png"}]));
+    export(&b.join("b.json"), "721", json!([{"url": "y.png", "fileName": "y.png"}]));
+    png(&b.join("y.png"), b"B-FILE");
+    import_paths(&db, std::slice::from_ref(&a));
+    import_paths(&db, std::slice::from_ref(&b));
+    // Message of channel 720 with a stored localPath into b's root.
+    set_local_path(&db, "720", &b.join("y.png"));
+    let base = spawn(cfg, db.clone()).await;
+    let r = reqwest::get(format!("{base}/api/media/{}/0", rowid_for(&db, "720"))).await.unwrap();
+    assert_eq!(r.status(), 404, "other channel's root must not apply");
+    let r = reqwest::get(format!("{base}/api/media/{}/0", rowid_for(&db, "721"))).await.unwrap();
+    assert_eq!(r.status(), 200, "own root still works");
+}
+
+#[tokio::test]
+async fn prefix_sibling_encoded_dotdot_windows_and_unc_paths_are_refused() {
+    let (d, cfg, db) = setup();
+    let root = d.path().join("exports");
+    let sibling = d.path().join("exports-evil");
+    std::fs::create_dir_all(&sibling).unwrap();
+    png(&sibling.join("s.png"), b"SIBLING");
+    let outside = d.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    png(&outside.join("o.png"), b"OUTSIDE");
+    let chans = ["730", "731", "732", "733", "734", "735"];
+    for ch in chans {
+        export(&root.join(format!("{ch}.json")), ch, json!([{"url": "p.png", "fileName": "p.png"}]));
+    }
+    import_paths(&db, std::slice::from_ref(&root));
+    set_local_path(&db, "730", &sibling.join("s.png")); // prefix sibling
+    set_local_path(&db, "731", &root.join("..%2foutside%2fo.png")); // encoded ..
+    set_local_path(&db, "732", &root.join("%2e%2e/outside/o.png"));
+    set_local_path(&db, "733", Path::new("C:\\outside\\o.png")); // Windows drive path
+    set_local_path(&db, "734", Path::new("\\\\server\\share\\o.png")); // UNC
+    set_local_path(&db, "735", &root.join("../outside/o.png")); // plain ..
+    let base = spawn(cfg, db.clone()).await;
+    for ch in chans {
+        let r = reqwest::get(format!("{base}/api/media/{}/0", rowid_for(&db, ch))).await.unwrap();
+        assert_eq!(r.status(), 404, "channel {ch}");
+    }
+}
+
+/// Beatrice (round 2): old databases get import_roots backfilled from the
+/// root each successful import recorded; rows that never recorded one stay
+/// without (media fails closed).
+#[test]
+fn migration_backfills_import_roots_from_recorded_roots_only() {
+    let (d, cfg, db) = setup();
+    let root = d.path().join("exports");
+    export(&root.join("a.json"), "740", json!([]));
+    import_paths(&db, std::slice::from_ref(&root));
+    let c = db.conn().unwrap();
+    c.execute("DELETE FROM import_roots", []).unwrap();
+    // A failed/older row without a recorded root.
+    c.execute("INSERT INTO import_files(path,fingerprint,status,root) VALUES('/nowhere/x.json','fp','done',NULL)", []).unwrap();
+    drop(c);
+    let db2 = discord_analyzer::db::Db::open(&cfg.db_path()).unwrap();
+    let roots = import::media_roots(&db2.conn().unwrap()).unwrap();
+    assert_eq!(roots.len(), 1, "{roots:?}");
+    assert!(roots[0].ends_with("exports"), "{roots:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlinked_directory_inside_root_pointing_outside_is_refused() {
+    let (d, cfg, db) = setup();
+    let root = d.path().join("exports");
+    let outside = d.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    png(&outside.join("o.png"), b"OUTSIDE-DIR");
+    export(&root.join("a.json"), "750", json!([{"url": "link/o.png", "fileName": "o.png"}]));
+    std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+    import_paths(&db, std::slice::from_ref(&root));
+    let base = spawn(cfg, db.clone()).await;
+    let r = reqwest::get(format!("{base}/api/media/{}/0", rowid_for(&db, "750"))).await.unwrap();
+    assert_eq!(r.status(), 404);
+}
