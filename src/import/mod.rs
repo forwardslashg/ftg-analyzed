@@ -288,6 +288,11 @@ fn backfill_legacy_hashes(conn: &rusqlite::Connection, incoming_size: u64) -> Re
 fn record_root(c: &rusqlite::Connection, path: &str, root: &Path) -> Result<()> {
     let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     c.execute("UPDATE import_files SET root=?2 WHERE path=?1", rusqlite::params![path, root.to_string_lossy()])?;
-    c.execute("INSERT OR IGNORE INTO import_roots(path, root) VALUES(?1, ?2)", rusqlite::params![path, root.to_string_lossy()])?;
+    // The v3 migration rebuilds import_roots once; later imports keep it in
+    // sync here. Only sane roots (absolute, canonical, not "/") are recorded.
+    let rs = root.to_string_lossy().to_string();
+    if crate::db::valid_media_root(&rs) {
+        c.execute("INSERT OR IGNORE INTO import_roots(path, root) VALUES(?1, ?2)", rusqlite::params![path, rs])?;
+    }
     Ok(())
 }

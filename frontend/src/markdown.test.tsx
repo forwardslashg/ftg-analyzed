@@ -43,9 +43,11 @@ describe("QA: citations, mentions and custom emoji", () => {
     const clicked: number[] = [];
     const { container } = render(<Markdown text="Alpha [1]. Beta [2][3]. Gamma [4, 5]. Delta [6-8]." ctx={{ onCite: (n) => clicked.push(n) }} />);
     const btns = [...container.querySelectorAll("button.cite")];
-    expect(btns.map((b) => b.textContent)).toEqual(["[1]", "[2]", "[3]", "[4]", "[5]", "[6]", "[7]", "[8]"]);
-    (btns[6] as HTMLButtonElement).click();
-    expect(clicked).toEqual([7]);
+    expect(btns.map((b) => b.textContent)).toEqual(["1", "2", "3", "4", "5", "6", "8"]);
+    // The original citation text is kept as written.
+    expect([...container.querySelectorAll(".cite-group")].map((g) => g.textContent)).toEqual(["[1]", "[2]", "[3]", "[4, 5]", "[6-8]"]);
+    (btns[5] as HTMLButtonElement).click();
+    expect(clicked).toEqual([6]);
   });
   it("renders mentions and channel links as names", () => {
     const ctx = { mention: (id: string) => (id === "111" ? "Alice" : undefined), channel: (id: string) => (id === "333" ? "general" : undefined) };

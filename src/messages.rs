@@ -106,7 +106,63 @@ pub fn query(c: &Connection, where_sql: &str, params: Vec<SqlValue>, order_limit
     let sql = format!("{SELECT} WHERE {where_sql} {order_limit}");
     let mut st = c.prepare_cached(&sql)?;
     let rows = st.query_map(rusqlite::params_from_iter(params), map_row)?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    let mut v: Vec<MessageView> = rows.collect::<Result<_, _>>()?;
+    resolve_mentions(c, &mut v)?;
+    Ok(v)
+}
+
+static MENTION_RE: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"<@(!|&)?(\d+)>").unwrap());
+
+/// Fill `mentions` for messages whose export left it empty: DiscordChatExporter
+/// only lists mentions when the export was made with that option, but the
+/// content still has `<@id>` / `<@!id>` / `<@&role>` tokens. Each entry is
+/// `{"id", "name", "kind": "user"|"role"}`; `name` is null when unknown.
+fn resolve_mentions(c: &Connection, msgs: &mut [MessageView]) -> Result<()> {
+    use serde_json::json;
+    let mut need: Vec<usize> = vec![];
+    let mut ids: std::collections::HashSet<String> = Default::default();
+    for (i, m) in msgs.iter().enumerate() {
+        let empty = !m.mentions.is_array() || m.mentions.as_array().map(|a| a.is_empty()).unwrap_or(true);
+        if empty && m.content.contains("<@") {
+            need.push(i);
+            for cap in MENTION_RE.captures_iter(&m.content) {
+                if cap.get(1).map(|x| x.as_str()) != Some("&") {
+                    ids.insert(cap[2].to_string());
+                }
+            }
+        }
+    }
+    if need.is_empty() {
+        return Ok(());
+    }
+    let mut names: std::collections::HashMap<String, String> = Default::default();
+    if !ids.is_empty() {
+        let list = ids.iter().map(|i| format!("'{}'", i.replace('\'', ""))).collect::<Vec<_>>().join(",");
+        let mut st = c.prepare(&format!("SELECT id, COALESCE(NULLIF(nickname,''), name) FROM authors WHERE id IN ({list})"))?;
+        for r in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (id, n) = r?;
+            names.insert(id, n);
+        }
+    }
+    for i in need {
+        let m = &mut msgs[i];
+        let mut out = vec![];
+        let mut seen = std::collections::HashSet::new();
+        for cap in MENTION_RE.captures_iter(&m.content) {
+            let role = cap.get(1).map(|x| x.as_str()) == Some("&");
+            let id = cap[2].to_string();
+            if !seen.insert((role, id.clone())) {
+                continue;
+            }
+            let name = if role { None } else { names.get(&id).cloned() };
+            out.push(json!({"id": id, "name": name, "kind": if role { "role" } else { "user" }}));
+        }
+        if !out.is_empty() {
+            m.mentions = Value::Array(out);
+        }
+    }
+    Ok(())
 }
 
 pub fn by_rowids(c: &Connection, ids: &[i64]) -> Result<Vec<MessageView>> {

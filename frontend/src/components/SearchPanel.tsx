@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { api, fmtFull, type Filters, type Guild, type SearchResponse } from "../api";
 import { FilterBar } from "./Filters";
 import { MessageRow } from "./MessageList";
@@ -10,12 +10,15 @@ export function SearchPanel({ guilds, initial, loadRemote, onJump }: { guilds: G
   const [res, setRes] = useState<SearchResponse | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
-  const run = async (e?: React.FormEvent) => {
+  const run = async (e?: React.FormEvent, override?: Filters) => {
     e?.preventDefault();
     if (!q.trim()) return;
+    searched.current = true;
     setBusy(true); setErr(null);
-    try { setRes(await api.search(q, f, mode)); } catch (x: any) { setRes(null); setErr(x.message); } finally { setBusy(false); }
+    try { setRes(await api.search(q, override ?? f, mode)); } catch (x: any) { setRes(null); setErr(x.message); } finally { setBusy(false); }
   };
+  // "Swap dates" on reversed From/To reruns the last search with the fixed range.
+  const searched = useRef(false);
   return (
     <div className="panel">
       <form className="row" onSubmit={run}>
@@ -25,7 +28,7 @@ export function SearchPanel({ guilds, initial, loadRemote, onJump }: { guilds: G
         </select>
         <button type="submit" disabled={busy}>{busy ? "…" : "Search"}</button>
       </form>
-      <FilterBar guilds={guilds} value={f} onChange={setF} />
+      <FilterBar guilds={guilds} value={f} onChange={setF} onSwap={(nf) => { if (searched.current) run(undefined, nf); }} />
       <div className="muted small">Search runs locally (SQLite FTS5 + Qdrant). Nothing leaves this machine.</div>
       {err && <div className="error">{err}</div>}
       {res && (

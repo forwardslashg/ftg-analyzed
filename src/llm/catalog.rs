@@ -144,3 +144,26 @@ pub fn search<'a>(cat: &'a Catalog, q: &str) -> Vec<&'a CatalogModel> {
     let q = q.trim().to_lowercase();
     cat.models.iter().filter(|m| q.is_empty() || m.id.to_lowercase().contains(&q) || m.name.as_deref().map(|n| n.to_lowercase().contains(&q)).unwrap_or(false)).collect()
 }
+
+/// Remove `.models-*.tmp` files left in `data/cache` by a crash between the
+/// temp write and the rename. Only regular files with that exact name shape
+/// are removed (symlinks and directories are left alone).
+pub fn cleanup_tmp(cfg: &Config) -> usize {
+    let dir = cfg.data_dir.join("cache");
+    let Ok(rd) = std::fs::read_dir(&dir) else { return 0 };
+    let mut n = 0;
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if !(name.starts_with(".models-") && name.ends_with(".tmp")) {
+            continue;
+        }
+        let Ok(md) = std::fs::symlink_metadata(e.path()) else { continue };
+        if !md.is_file() {
+            continue;
+        }
+        if std::fs::remove_file(e.path()).is_ok() {
+            n += 1;
+        }
+    }
+    n
+}

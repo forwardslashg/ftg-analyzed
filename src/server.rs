@@ -389,14 +389,15 @@ async fn authors(State(s): State<AppState>, Qs(q): Qs<AuthorsQ>) -> R<Value> {
             let c = db.conn()?;
             let like = format!("%{}%", q.q.unwrap_or_default());
             let mut st = c.prepare(
-                "SELECT a.id, a.name, a.nickname, a.avatar_url, a.color, COUNT(m.rowid) n FROM authors a JOIN messages m ON m.author_id=a.id
+                "SELECT a.id, a.name, a.nickname, a.avatar_url, a.color, COUNT(m.rowid) n, a.roles_json FROM authors a JOIN messages m ON m.author_id=a.id
                  WHERE (a.name LIKE ?1 OR a.nickname LIKE ?1) AND (?2 IS NULL OR m.channel_id=?2)
                  GROUP BY a.id ORDER BY n DESC LIMIT 200",
             )?;
             let v: Vec<Value> = st
                 .query_map(rusqlite::params![like, q.channel], |r| {
                     Ok(json!({"id": r.get::<_, String>(0)?, "name": r.get::<_, String>(1)?, "nickname": r.get::<_, Option<String>>(2)?,
-                              "avatar_url": r.get::<_, Option<String>>(3)?, "color": r.get::<_, Option<String>>(4)?, "messages": r.get::<_, i64>(5)?}))
+                              "avatar_url": r.get::<_, Option<String>>(3)?, "color": r.get::<_, Option<String>>(4)?, "messages": r.get::<_, i64>(5)?,
+                              "roles": r.get::<_, Option<String>>(6)?.and_then(|s| serde_json::from_str::<Value>(&s).ok()).unwrap_or(json!([]))}))
                 })?
                 .collect::<Result<_, _>>()?;
             Ok(json!(v))
@@ -736,8 +737,10 @@ async fn media(State(s): State<AppState>, Path((rowid, idx)): Path<(i64, usize)>
     let db = s.db.clone();
     let (bytes, mime) = blocking(move || {
         let c = db.conn()?;
-        let (att, channel): (Option<String>, String) =
-            c.query_row("SELECT attachments_json, channel_id FROM messages WHERE rowid=?1", [rowid], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let (att, channel, import_path): (Option<String>, String, Option<String>) =
+            c.query_row("SELECT attachments_json, channel_id, import_path FROM messages WHERE rowid=?1", [rowid], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?;
         let v: Vec<Value> = att.and_then(|a| serde_json::from_str(&a).ok()).unwrap_or_default();
         let a = v.get(idx).ok_or_else(|| anyhow::anyhow!("no local file"))?;
         let url = a.get("url").and_then(|u| u.as_str()).unwrap_or("").trim().to_ascii_lowercase();
@@ -746,7 +749,7 @@ async fn media(State(s): State<AppState>, Path((rowid, idx)): Path<(i64, usize)>
         }
         let p = a.get("localPath").and_then(|p| p.as_str()).ok_or_else(|| anyhow::anyhow!("no local file"))?;
         let p = std::fs::canonicalize(p)?;
-        let roots = crate::import::media_roots_for_channel(&c, Some(&channel))?;
+        let roots = crate::db::media_roots_for_message(&c, import_path.as_deref(), &channel)?;
         let inside = roots.iter().filter_map(|r| std::fs::canonicalize(r).ok()).any(|r| p.starts_with(&r));
         if !inside {
             anyhow::bail!("path outside imported export folders");
@@ -792,6 +795,10 @@ fn media_mime(ext: &str) -> Option<&'static str> {
 
 pub async fn serve(cfg: Config) -> anyhow::Result<()> {
     let db = Db::open(&cfg.db_path())?;
+    let n = crate::llm::catalog::cleanup_tmp(&cfg);
+    if n > 0 {
+        tracing::info!("removed {n} leftover catalog temp file(s)");
+    }
     let embed = EmbedHandle::default();
     let summ = Summarizer::new(cfg.clone(), db.clone(), embed.active.clone());
     let st = AppState { base: Arc::new(cfg.clone()), db, embed, summ: summ.clone() };

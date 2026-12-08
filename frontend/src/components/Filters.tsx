@@ -16,7 +16,7 @@ export function swapRange(f: Filters): Filters {
   return { ...f, from: f.to - day, to: f.from + day };
 }
 
-export function FilterBar({ guilds, value, onChange, showAttach = true }: { guilds: Guild[]; value: Filters; onChange: (f: Filters) => void; showAttach?: boolean }) {
+export function FilterBar({ guilds, value, onChange, showAttach = true, onSwap }: { guilds: Guild[]; value: Filters; onChange: (f: Filters) => void; showAttach?: boolean; onSwap?: (f: Filters) => void }) {
   const [authors, setAuthors] = useState<{ id: string; name: string; nickname?: string; messages: number }[]>([]);
   useEffect(() => { api.authors(value.channel).then(setAuthors).catch(() => setAuthors([])); }, [value.channel]);
   const channels = guilds.flatMap((g) => g.channels.map((c) => ({ ...c, guild: g.name, gid: g.id })));
@@ -40,7 +40,7 @@ export function FilterBar({ guilds, value, onChange, showAttach = true }: { guil
       {reversedRange(value) && (
         <span className="warn small range-note" role="status">
           From is after To, so nothing can match.{" "}
-          <button type="button" className="linklike" onClick={() => onChange(swapRange(value))}>Swap dates</button>
+          <button type="button" className="linklike" onClick={() => { const s = swapRange(value); onChange(s); onSwap?.(s); }}>Swap dates</button>
         </span>
       )}
       {showAttach && <label><input type="checkbox" checked={!!value.has_attachment} onChange={(e) => onChange({ ...value, has_attachment: e.target.checked || undefined })} /> has attachment</label>}

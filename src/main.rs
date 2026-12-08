@@ -78,6 +78,9 @@ enum Cmd {
     MockOllama {
         #[arg(long, default_value = "127.0.0.1:11435")]
         bind: String,
+        /// Print this build's mock version/build id (JSON) and exit.
+        #[arg(long)]
+        print_version: bool,
     },
 }
 
@@ -248,7 +251,10 @@ async fn main() -> Result<()> {
                 }
             }
         }
-        Cmd::MockOllama { bind } => {
+        Cmd::MockOllama { print_version: true, .. } => {
+            println!("{}", serde_json::json!({"mock": "discord-analyzer", "version": mock_ollama::MOCK_VERSION, "build": mock_ollama::MOCK_BUILD}));
+        }
+        Cmd::MockOllama { bind, .. } => {
             let (a, _) = mock_ollama::spawn(&bind).await?;
             println!("mock ollama on http://{a}  (set ollama.url to this)");
             tokio::signal::ctrl_c().await?;

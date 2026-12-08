@@ -5,7 +5,7 @@ use anyhow::Result;
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
@@ -98,8 +98,50 @@ fn has_column(c: &Connection, table: &str, col: &str) -> Result<bool> {
     Ok(names.iter().any(|n| n == col))
 }
 
-/// Additive migrations for databases created by earlier drafts.
+fn schema_version(c: &Connection) -> i64 {
+    meta_get(c, "schema_version").ok().flatten().and_then(|v| v.parse().ok()).unwrap_or(0)
+}
+
+fn set_schema_version(c: &Connection, v: i64) -> Result<()> {
+    c.execute(
+        "INSERT INTO meta(key,value) VALUES('schema_version',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        [v.to_string()],
+    )?;
+    Ok(())
+}
+
+/// A media root is only trusted if it is absolute, contains no `..`, is not
+/// the filesystem root, and (when it exists) is already canonical.
+pub fn valid_media_root(root: &str) -> bool {
+    let p = std::path::Path::new(root);
+    if root.is_empty() || !p.is_absolute() {
+        return false;
+    }
+    let comps: Vec<_> = p.components().collect();
+    if comps.iter().any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::CurDir)) {
+        return false;
+    }
+    if comps.len() <= 1 {
+        return false; // "/"
+    }
+    // No trailing slash or doubled slashes: the stored text must be the
+    // normalized form.
+    let normalized: std::path::PathBuf = comps.iter().collect();
+    if normalized.as_os_str() != p.as_os_str() {
+        return false;
+    }
+    match std::fs::canonicalize(p) {
+        Ok(c) => c.as_os_str() == p.as_os_str(),
+        Err(_) => true, // missing folder: nothing can be served from it anyway
+    }
+}
+
+/// Additive, versioned migrations for databases created by earlier drafts.
+/// Each step runs once; the applied version is kept in meta.schema_version.
 fn migrate(c: &Connection) -> Result<()> {
+    let mut v = schema_version(c);
+    // Fresh databases have the full schema already; treat them like v0 and run
+    // every additive step (all steps are idempotent).
     // v2: remember the export folder the user passed (media root) and a full
     // content hash (dedupe the same export imported from another path).
     if !has_column(c, "import_files", "root")? {
@@ -113,20 +155,75 @@ fn migrate(c: &Connection) -> Result<()> {
            path TEXT NOT NULL, root TEXT NOT NULL, PRIMARY KEY(path, root));
          CREATE INDEX IF NOT EXISTS idx_import_sha ON import_files(content_sha256);",
     )?;
-    // Backfill import_roots from the root each successful import recorded
-    // (import_files.root). Rows from drafts that never recorded a root stay
-    // without one: media fails closed (404) until that export is imported
-    // again, which records its root.
+    if v < 2 {
+        v = 2;
+        set_schema_version(c, v)?;
+    }
+    // v3 (Beatrice round 2): rebuild import_roots from scratch using the root
+    // each successful import recorded (import_files.root), so stale rows left
+    // by the a2e1f80 duplicate bug disappear. Only sane roots are kept.
+    // messages.import_path ties each message to the import that wrote it, so
+    // media is checked against that import's root only.
+    if v < 3 {
+        if !has_column(c, "messages", "import_path")? {
+            c.execute_batch("ALTER TABLE messages ADD COLUMN import_path TEXT;")?;
+        }
+        rebuild_import_roots(c)?;
+        backfill_message_import_path(c)?;
+        v = 3;
+        set_schema_version(c, v)?;
+    }
+    Ok(())
+}
+
+/// Replace import_roots with exactly the roots recorded by successful imports.
+pub fn rebuild_import_roots(c: &Connection) -> Result<()> {
+    let rows: Vec<(String, String)> = c
+        .prepare("SELECT path, root FROM import_files WHERE status='done' AND root IS NOT NULL")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let tx = c.unchecked_transaction()?;
+    tx.execute("DELETE FROM import_roots", [])?;
+    for (path, root) in rows {
+        if valid_media_root(&root) {
+            tx.execute("INSERT OR IGNORE INTO import_roots(path, root) VALUES(?1, ?2)", rusqlite::params![path, root])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Legacy messages (written before messages.import_path existed) are tied to
+/// their import only when the channel has exactly one successful import; with
+/// several imports per channel the writer is unknown and stays NULL.
+pub fn backfill_message_import_path(c: &Connection) -> Result<()> {
     c.execute(
-        "INSERT OR IGNORE INTO import_roots(path, root)
-         SELECT path, root FROM import_files WHERE status='done' AND root IS NOT NULL AND root<>''",
+        "UPDATE messages SET import_path = (
+           SELECT MIN(f.path) FROM import_files f WHERE f.status='done' AND f.channel_id = messages.channel_id)
+         WHERE import_path IS NULL
+           AND (SELECT COUNT(*) FROM import_files f WHERE f.status='done' AND f.channel_id = messages.channel_id) = 1",
         [],
     )?;
-    c.execute(
-        "INSERT INTO meta(key,value) VALUES('schema_version',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        [SCHEMA_VERSION.to_string()],
-    )?;
     Ok(())
+}
+
+/// Media roots for one message: the root of the import that wrote it.
+/// Legacy messages without provenance fall back to the roots of the
+/// successful imports of their channel.
+pub fn media_roots_for_message(c: &Connection, import_path: Option<&str>, channel: &str) -> Result<Vec<PathBuf>> {
+    if let Some(p) = import_path {
+        let v: Vec<PathBuf> = c
+            .prepare(
+                "SELECT DISTINCT r.root FROM import_roots r JOIN import_files f ON f.path=r.path
+                 WHERE f.status='done' AND r.path=?1",
+            )?
+            .query_map([p], |r| r.get::<_, String>(0))?
+            .filter_map(|r| r.ok())
+            .map(PathBuf::from)
+            .collect();
+        return Ok(v);
+    }
+    crate::import::media_roots_for_channel(c, Some(channel))
 }
 
 #[derive(Clone, Debug)]

@@ -262,6 +262,7 @@ fn migration_backfills_import_roots_from_recorded_roots_only() {
     import_paths(&db, std::slice::from_ref(&root));
     let c = db.conn().unwrap();
     c.execute("DELETE FROM import_roots", []).unwrap();
+    c.execute("UPDATE meta SET value='2' WHERE key='schema_version'", []).unwrap(); // a v2 database
     // A failed/older row without a recorded root.
     c.execute("INSERT INTO import_files(path,fingerprint,status,root) VALUES('/nowhere/x.json','fp','done',NULL)", []).unwrap();
     drop(c);
@@ -300,6 +301,7 @@ async fn unchanged_reimport_of_same_path_records_its_root() {
     let c = db.conn().unwrap();
     c.execute("DELETE FROM import_roots", []).unwrap();
     c.execute("UPDATE import_files SET root=NULL", []).unwrap();
+    c.execute("UPDATE messages SET import_path=NULL", []).unwrap();
     drop(c);
     let base = spawn(cfg, db.clone()).await;
     let r = reqwest::get(format!("{base}/api/media/{}/0", rowid_for(&db, "760"))).await.unwrap();
@@ -308,4 +310,169 @@ async fn unchanged_reimport_of_same_path_records_its_root() {
     assert_eq!(r[0].status, "unchanged", "{r:?}");
     let r = reqwest::get(format!("{base}/api/media/{}/0", rowid_for(&db, "760"))).await.unwrap();
     assert_eq!(r.status(), 200, "same-path re-import records the root");
+}
+
+fn roots_rows(db: &discord_analyzer::db::Db) -> Vec<(String, String)> {
+    let c = db.conn().unwrap();
+    c.prepare("SELECT path, root FROM import_roots ORDER BY path, root").unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<Result<_, _>>().unwrap()
+}
+
+fn set_version(db: &discord_analyzer::db::Db, v: i64) {
+    db.conn().unwrap().execute("UPDATE meta SET value=?1 WHERE key='schema_version'", [v.to_string()]).unwrap();
+}
+
+/// Beatrice (round 4): a stale import_roots row left by the a2e1f80 duplicate
+/// bug is removed by the one-time v3 rebuild; bad roots ("/", relative, "..",
+/// non-canonical) recorded in import_files are not copied.
+#[tokio::test]
+async fn v3_migration_removes_stale_roots_and_skips_bad_roots() {
+    let (d, cfg, db) = setup();
+    let root = d.path().join("jan-export");
+    let home = d.path().join("home");
+    export(&root.join("a.json"), "770", json!([{"url": "a_files/pic.png", "fileName": "pic.png"}]));
+    std::fs::create_dir_all(root.join("a_files")).unwrap();
+    png(&root.join("a_files/pic.png"), b"inside");
+    std::fs::create_dir_all(&home).unwrap();
+    png(&home.join("private.png"), b"SECRET");
+    import_paths(&db, std::slice::from_ref(&root));
+    let c = db.conn().unwrap();
+    // Plant the a2e1f80 leftover: a duplicate's folder recorded as a root.
+    let jan_path: String = c.query_row("SELECT path FROM import_files WHERE status='done'", [], |r| r.get(0)).unwrap();
+    c.execute("INSERT INTO import_roots(path, root) VALUES(?1, ?2)", rusqlite::params![jan_path, home.to_string_lossy()]).unwrap();
+    c.execute("INSERT INTO import_roots(path, root) VALUES(?1, '/')", rusqlite::params![jan_path]).unwrap();
+    // Bad roots recorded on done import rows.
+    for (i, bad) in ["/", "relative/dir", "", "/tmp/../etc"].iter().enumerate() {
+        c.execute("INSERT INTO import_files(path,fingerprint,status,root) VALUES(?1,'fp','done',?2)", rusqlite::params![format!("/bad/{i}.json"), bad]).unwrap();
+    }
+    // Simulate a v2 database.
+    set_version(&db, 2);
+    drop(c);
+    set_local_path(&db, "770", &home.join("private.png"));
+    let base = spawn(cfg.clone(), db.clone()).await;
+    let r = reqwest::get(format!("{base}/api/media/{}/0", rowid_for(&db, "770"))).await.unwrap();
+    assert_eq!(r.status(), 200, "planted stale root serves home/ before the migration");
+
+    let db2 = discord_analyzer::db::Db::open(&cfg.db_path()).unwrap();
+    let rows = roots_rows(&db2);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0].1.ends_with("jan-export"), "{rows:?}");
+    let v: String = db2.conn().unwrap().query_row("SELECT value FROM meta WHERE key='schema_version'", [], |r| r.get(0)).unwrap();
+    assert_eq!(v, "3");
+    let r = reqwest::get(format!("{base}/api/media/{}/0", rowid_for(&db, "770"))).await.unwrap();
+    assert_eq!(r.status(), 404, "stale root removed");
+    set_local_path(&db, "770", &root.join("a_files/pic.png"));
+    let r = reqwest::get(format!("{base}/api/media/{}/0", rowid_for(&db, "770"))).await.unwrap();
+    assert_eq!(r.status(), 200, "legit root kept");
+}
+
+/// The v3 rebuild runs once: a root deleted by hand afterwards stays deleted
+/// across Db::open.
+#[test]
+fn v3_migration_runs_once() {
+    let (d, cfg, db) = setup();
+    let root = d.path().join("exports");
+    export(&root.join("a.json"), "780", json!([]));
+    import_paths(&db, std::slice::from_ref(&root));
+    assert_eq!(roots_rows(&db).len(), 1);
+    db.conn().unwrap().execute("DELETE FROM import_roots", []).unwrap();
+    let db2 = discord_analyzer::db::Db::open(&cfg.db_path()).unwrap();
+    assert_eq!(roots_rows(&db2).len(), 0, "migration must not re-add roots on every open");
+}
+
+#[test]
+fn valid_media_root_rules() {
+    use discord_analyzer::db::valid_media_root;
+    assert!(!valid_media_root("/"));
+    assert!(!valid_media_root(""));
+    assert!(!valid_media_root("relative/dir"));
+    assert!(!valid_media_root("/tmp/../etc"));
+    assert!(!valid_media_root("/tmp/./x"));
+    let d = tempfile::tempdir().unwrap();
+    let p = std::fs::canonicalize(d.path()).unwrap();
+    assert!(valid_media_root(p.to_str().unwrap()));
+    assert!(!valid_media_root(&format!("{}/", p.display())), "trailing slash is not canonical");
+    #[cfg(unix)]
+    {
+        let link = p.parent().unwrap().join(format!("da-link-{}", std::process::id()));
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&p, &link).unwrap();
+        assert!(!valid_media_root(link.to_str().unwrap()), "symlink is not canonical");
+        std::fs::remove_file(&link).unwrap();
+    }
+    assert!(valid_media_root("/nonexistent/folder/for/test"), "missing absolute folder is harmless");
+}
+
+/// Beatrice (round 4, optional): a different export that claims an existing
+/// channel id adds its folder only for the messages it wrote.
+#[tokio::test]
+async fn attachment_is_checked_against_the_root_of_the_import_that_wrote_it() {
+    let (d, cfg, db) = setup();
+    let jan = d.path().join("jan-export");
+    let home = d.path().join("home");
+    let doc = |path: &Path, msgs: serde_json::Value| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, json!({"guild": {"id": "70", "name": "G"}, "channel": {"id": "820", "name": "c"}, "messages": msgs}).to_string()).unwrap();
+    };
+    doc(&jan.join("a.json"), json!([{"id": "j1", "timestamp": "2024-01-01T00:00:00+00:00", "author": {"id": "1", "name": "ann"}, "content": "pic",
+        "attachments": [{"url": "pic.png", "fileName": "pic.png"}]}]));
+    png(&jan.join("pic.png"), b"JAN");
+    doc(&home.join("b.json"), json!([{"id": "h1", "timestamp": "2024-02-01T00:00:00+00:00", "author": {"id": "1", "name": "ann"}, "content": "other",
+        "attachments": [{"url": "private.png", "fileName": "private.png"}]}]));
+    png(&home.join("private.png"), b"SECRET");
+    import_paths(&db, std::slice::from_ref(&jan));
+    let r = import_paths(&db, std::slice::from_ref(&home));
+    assert_eq!(r[0].status, "imported", "{r:?}");
+    let c = db.conn().unwrap();
+    let j1: i64 = c.query_row("SELECT rowid FROM messages WHERE id='j1'", [], |r| r.get(0)).unwrap();
+    let h1: i64 = c.query_row("SELECT rowid FROM messages WHERE id='h1'", [], |r| r.get(0)).unwrap();
+    // January's message with a stored localPath pointing into home/.
+    let att = json!([{"url": "pic.png", "fileName": "pic.png", "localPath": home.join("private.png").to_string_lossy()}]).to_string();
+    c.execute("UPDATE messages SET attachments_json=?1 WHERE rowid=?2", rusqlite::params![att, j1]).unwrap();
+    drop(c);
+    let base = spawn(cfg, db.clone()).await;
+    let r = reqwest::get(format!("{base}/api/media/{j1}/0")).await.unwrap();
+    assert_eq!(r.status(), 404, "jan message must not use home's root");
+    let r = reqwest::get(format!("{base}/api/media/{h1}/0")).await.unwrap();
+    assert_eq!(r.status(), 200, "home's own message uses home's root");
+}
+
+/// Emilia (round 4): the messages API returns resolved mentions instead of []
+/// when the export left `mentions` empty but the content has <@id> tokens.
+#[test]
+fn messages_api_resolves_mentions_from_content() {
+    let (d, _cfg, db) = setup();
+    let p = d.path().join("m.json");
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(&p, json!({"guild": {"id": "70", "name": "G"}, "channel": {"id": "830", "name": "c"}, "messages": [
+        {"id": "a1", "timestamp": "2024-01-01T00:00:00+00:00", "author": {"id": "1", "name": "ann"}, "content": "hi", "mentions": []},
+        {"id": "a2", "timestamp": "2024-01-01T00:01:00+00:00", "author": {"id": "2", "name": "bob", "nickname": "Bobby"}, "content": "hello", "mentions": []},
+        {"id": "a3", "timestamp": "2024-01-01T00:02:00+00:00", "author": {"id": "1", "name": "ann"},
+         "content": "<@2> and <@!2> and <@999999999999999999> and <@&5>", "mentions": []}
+    ]}).to_string()).unwrap();
+    import_paths(&db, std::slice::from_ref(&p));
+    let c = db.conn().unwrap();
+    let v = discord_analyzer::messages::query(&c, "m.id='a3'", vec![], "").unwrap();
+    assert_eq!(v[0].mentions, json!([
+        {"id": "2", "name": "Bobby", "kind": "user"},
+        {"id": "999999999999999999", "name": null, "kind": "user"},
+        {"id": "5", "name": null, "kind": "role"}
+    ]));
+    let v = discord_analyzer::messages::query(&c, "m.id='a1'", vec![], "").unwrap();
+    assert_eq!(v[0].mentions, json!([]));
+}
+
+#[test]
+fn catalog_tmp_files_are_cleaned_on_startup() {
+    let (d, mut cfg, _db) = setup();
+    cfg.data_dir = d.path().join("data");
+    let cache = cfg.data_dir.join("cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::write(cache.join(".models-123-featherless-456.tmp"), b"x").unwrap();
+    std::fs::write(cache.join("models-featherless.json"), b"{}").unwrap();
+    std::fs::create_dir_all(cache.join(".models-dir.tmp")).unwrap();
+    assert_eq!(discord_analyzer::llm::catalog::cleanup_tmp(&cfg), 1);
+    assert!(!cache.join(".models-123-featherless-456.tmp").exists());
+    assert!(cache.join("models-featherless.json").exists());
+    assert!(cache.join(".models-dir.tmp").exists());
 }

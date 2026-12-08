@@ -9,6 +9,13 @@ use std::sync::Arc;
 
 pub const DIM: usize = 64;
 
+/// Bump when the mock's answers/embeddings change in a way that matters for QA.
+pub const MOCK_VERSION: &str = "2";
+pub const MOCK_BUILD: &str = match option_env!("DA_BUILD_ID") {
+    Some(b) => b,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 #[derive(Default)]
 pub struct Counters {
     pub chat: AtomicU64,
@@ -43,6 +50,9 @@ pub fn router(c: Arc<Counters>) -> Router {
     let c2 = c.clone();
     Router::new()
         .route("/api/tags", get(|| async { Json(json!({"models": [{"name": "mock-chat:latest"}, {"name": "mock-embed:latest"}]})) }))
+        // Identity for `run.sh mock-serve`: lets it tell a current mock from a
+        // stale one left by an older build (older mocks return 404 here).
+        .route("/mock/version", get(|| async { Json(json!({"mock": "discord-analyzer", "version": MOCK_VERSION, "build": MOCK_BUILD})) }))
         .route(
             "/api/embed",
             post(move |Json(b): Json<Value>| {

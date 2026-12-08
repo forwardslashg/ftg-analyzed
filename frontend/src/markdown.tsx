@@ -10,19 +10,27 @@ export type MdCtx = {
   emojiUrl?: (id: string, animated: boolean) => string | undefined;
 };
 
-/// "[2]", "[1, 3]" or "[1-3]" -> one link button per source number.
+/// "[2]", "[1, 2]" or "[1-3]" keep their original text; each number is its
+/// own clickable citation button. A range links each of its numbers to the
+/// first source of the range's start (the written range is not expanded).
 function citationButtons(t: string, ctx: MdCtx, key: string): ReactNode[] {
-  const inner = t.slice(1, -1);
-  const nums: number[] = [];
-  for (const part of inner.split(",")) {
-    const range = /^\s*(\d+)\s*[-–]\s*(\d+)\s*$/.exec(part);
-    if (range) {
-      const a = Number(range[1]), b = Number(range[2]);
-      if (b >= a && b - a < 50) for (let n = a; n <= b; n++) nums.push(n);
-    } else if (/^\s*\d+\s*$/.test(part)) nums.push(Number(part));
-  }
   if (!ctx.onCite) return [t];
-  return nums.map((n, i) => <button key={`${key}-${i}`} className="cite" onClick={() => ctx.onCite!(n)}>[{n}]</button>);
+  const inner = t.slice(1, -1);
+  const parts: ReactNode[] = ["["];
+  const re = /\d+|[^\d]+/g;
+  let m: RegExpExecArray | null;
+  let i = 0;
+  while ((m = re.exec(inner))) {
+    const tok = m[0];
+    if (/^\d+$/.test(tok)) {
+      const n = Number(tok);
+      parts.push(<button key={`${key}-${i++}`} className="cite cite-num" onClick={() => ctx.onCite!(n)}>{tok}</button>);
+    } else {
+      parts.push(tok);
+    }
+  }
+  parts.push("]");
+  return [<span key={key} className="cite-group">{parts}</span>];
 }
 
 const safeHref = (u: string) => (/^https?:\/\//i.test(u) ? u : undefined);

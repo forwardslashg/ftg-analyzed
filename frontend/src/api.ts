@@ -107,6 +107,8 @@ export type CatalogResponse = { provider: string; cloud_enabled: boolean; source
 
 export const displayName = (a: { name: string; nickname?: string | null }) => a.nickname || a.name;
 export const fmtDate = (ts: number) => new Date(ts).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
+/** Discord date divider: "January 5, 2024". */
+export const fmtDayHeader = (ts: number) => new Date(ts).toLocaleDateString("en-US", { year: "numeric", month: "long", day: "numeric" });
 const sameDay = (a: Date, b: Date) => a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
 /** Discord style: "Today at 4:06 PM", "Yesterday at 4:06 PM", otherwise "12/31/2023 4:06 PM". */
 export const fmtDiscord = (ts: number, now: Date = new Date()) => {

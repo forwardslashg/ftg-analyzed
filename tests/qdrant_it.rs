@@ -71,3 +71,23 @@ async fn embed_resume_search_and_delete_against_real_qdrant() {
     qm.drop_collection().await.unwrap();
     qw.drop_collection().await.unwrap();
 }
+
+/// Beatrice (round 4): drop_collection reports a failed drop instead of
+/// pretending it worked. 404 (already gone) is still fine.
+#[tokio::test]
+async fn drop_collection_checks_response_status() {
+    use axum::{http::StatusCode, routing::delete, Router};
+    async fn srv(status: StatusCode) -> String {
+        let app = Router::new().route("/collections/{name}", delete(move || async move { status }));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        format!("http://{a}")
+    }
+    let q = Qdrant::new(&srv(StatusCode::INTERNAL_SERVER_ERROR).await, "c");
+    assert!(q.drop_collection().await.is_err(), "500 must be an error");
+    let q = Qdrant::new(&srv(StatusCode::NOT_FOUND).await, "c");
+    assert!(q.drop_collection().await.is_ok(), "404 = already gone");
+    let q = Qdrant::new(&srv(StatusCode::OK).await, "c");
+    assert!(q.drop_collection().await.is_ok());
+}

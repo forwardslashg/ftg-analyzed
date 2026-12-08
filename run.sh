@@ -64,15 +64,54 @@ case "$CMD" in
   status|models|gen-fixture|prune) exec "$BIN" "$CMD" "$@" ;;
   mock-serve)
     # No GPU needed: fake Ollama on :11435 (deterministic embeddings/answers).
+    # A mock we started is recorded in data/mock-ollama.pid. If something on
+    # :11435 answers with a different mock version/build (or is an older mock
+    # without /mock/version), it is restarted only if we can prove we own it:
+    # the pid file names a live process whose command line is this repo's
+    # binary running `mock-ollama`. Otherwise it is left alone and we stop.
     MOCK=""
-    if curl -fsS -o /dev/null http://127.0.0.1:11435/api/tags 2>/dev/null; then
-      echo "mock Ollama already running on 127.0.0.1:11435; reusing it"
-    else
-      "$BIN" mock-ollama --bind 127.0.0.1:11435 > data/mock-ollama.log 2>&1 &
+    MOCK_PORT="${DA_MOCK_PORT:-11435}"
+    WANT="$("$BIN" mock-ollama --print-version)"
+    pidf=data/mock-ollama.pid
+    owns_mock() {
+      local pid cmd pcwd
+      [ -f "$pidf" ] || return 1
+      pid="$(cat "$pidf" 2>/dev/null)"
+      [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null || return 1
+      cmd="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)"
+      pcwd="$(readlink "/proc/$pid/cwd" 2>/dev/null || true)"
+      [[ "$cmd" == *discord-analyzer*mock-ollama* && "$pcwd" == "$(pwd)" ]] || return 1
+      # ...and it must be the process actually listening on the mock port.
+      listener_pid | grep -qx "$pid"
+    }
+    listener_pid() {
+      ss -ltnpH "sport = :$MOCK_PORT" 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u
+    }
+    start_mock() {
+      "$BIN" mock-ollama --bind "127.0.0.1:$MOCK_PORT" > data/mock-ollama.log 2>&1 &
       MOCK=$!
+      echo "$MOCK" > "$pidf"
+    }
+    if curl -fsS -o /dev/null "http://127.0.0.1:$MOCK_PORT/api/tags" 2>/dev/null; then
+      HAVE="$(curl -fsS "http://127.0.0.1:$MOCK_PORT/mock/version" 2>/dev/null || true)"
+      if [ "$HAVE" = "$WANT" ]; then
+        echo "mock Ollama on 127.0.0.1:$MOCK_PORT is the current build; reusing it"
+      elif owns_mock; then
+        echo "stale mock Ollama on 127.0.0.1:$MOCK_PORT (started by this checkout); restarting it"
+        kill "$(cat "$pidf")" 2>/dev/null || true
+        for _ in $(seq 1 20); do curl -fsS -o /dev/null "http://127.0.0.1:$MOCK_PORT/api/tags" 2>/dev/null || break; sleep 0.25; done
+        rm -f "$pidf"
+        start_mock
+      else
+        echo "the Ollama mock on 127.0.0.1:$MOCK_PORT is stale or unknown and was not started by this checkout's run.sh; not touching it."
+        echo "stop it yourself, or run with DA_MOCK_PORT=<other port>."
+        exit 1
+      fi
+    else
+      start_mock
     fi
-    [ -n "$MOCK" ] && trap 'kill $MOCK 2>/dev/null' EXIT
-    export DA_OLLAMA_URL=http://127.0.0.1:11435
+    if [ -n "$MOCK" ]; then trap 'kill $MOCK 2>/dev/null; rm -f "$pidf"' EXIT; trap 'exit 143' TERM INT; fi
+    export DA_OLLAMA_URL="http://127.0.0.1:$MOCK_PORT"
     sleep 0.5; ensure_qdrant
     "$BIN" embed && "$BIN" serve "$@" ;;
   qdrant) ensure_qdrant; echo "qdrant up" ;;

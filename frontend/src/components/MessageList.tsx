@@ -1,16 +1,32 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { api, displayName, fmtDate, fmtDiscord, fmtFull, fmtTime, type Message } from "../api";
+import { api, displayName, fmtDayHeader, fmtDiscord, fmtFull, fmtTime, type Message } from "../api";
 import { Markdown } from "../markdown";
 import { useMdCtx } from "../mdctx";
 
 const GROUP_MS = 7 * 60 * 1000;
 
-export function Avatar({ name, url, color, loadRemote, size = 40 }: { name: string; url?: string | null; color?: string | null; loadRemote: boolean; size?: number }) {
+/** Discord default avatar colours, indexed by (user_id >> 22) % 6. */
+export const DISCORD_DEFAULT_AVATARS = ["#5865F2", "#747F8D", "#57F287", "#FEE75C", "#ED4245", "#EB459E"];
+
+export function defaultAvatarColor(userId: string): string {
+  try {
+    return DISCORD_DEFAULT_AVATARS[Number((BigInt(userId) >> 22n) % 6n)];
+  } catch {
+    let h = 0;
+    for (const c of userId) h = (h * 31 + c.charCodeAt(0)) >>> 0;
+    return DISCORD_DEFAULT_AVATARS[h % 6];
+  }
+}
+
+export function Avatar({ name, url, color, userId, loadRemote, size = 40 }: { name: string; url?: string | null; color?: string | null; userId?: string; loadRemote: boolean; size?: number }) {
   const [broken, setBroken] = useState(false);
-  if (loadRemote && url && !broken) return <img className="avatar" src={url} width={size} height={size} alt="" referrerPolicy="no-referrer" onError={() => setBroken(true)} />;
+  // Discord's own default avatars (cdn .../embed/avatars/N.png) are just a
+  // coloured circle; draw that locally instead of fetching it.
+  const isDefault = !!url && /\/embed\/avatars\/\d\.png/.test(url);
+  if (loadRemote && url && !isDefault && !broken) return <img className="avatar" src={url} width={size} height={size} alt="" referrerPolicy="no-referrer" onError={() => setBroken(true)} />;
   let h = 0;
   for (const c of name) h = (h * 31 + c.charCodeAt(0)) >>> 0;
-  const bg = color && /^#[0-9a-f]{6}$/i.test(color) ? color : `hsl(${h % 360} 45% 45%)`;
+  const bg = userId ? defaultAvatarColor(userId) : color && /^#[0-9a-f]{6}$/i.test(color) ? color : DISCORD_DEFAULT_AVATARS[h % 6];
   return <div className="avatar avatar-fallback" style={{ width: size, height: size, background: bg }}>{(name[0] || "?").toUpperCase()}</div>;
 }
 
@@ -60,7 +76,7 @@ export function MessageRow({ m, grouped, highlight, loadRemote, onJump }: { m: M
       </div>
       <div className="msg-main">
         <div className="msg-gutter">
-          {grouped ? <span className="hover-time" title={fmtFull(m.ts)}>{fmtTime(m.ts)}</span> : <Avatar name={name} url={m.author.avatar_url} color={m.author.color} loadRemote={loadRemote} />}
+          {grouped ? <span className="hover-time" title={fmtFull(m.ts)}>{fmtTime(m.ts)}</span> : <Avatar name={name} url={m.author.avatar_url} userId={m.author.id} loadRemote={loadRemote} />}
         </div>
         <div className="msg-body">
           {!grouped && (
@@ -169,7 +185,7 @@ export function MessageList({ channelId, jumpTo, loadRemote, onJump }: { channel
         lastDay = day;
         return (
           <div key={m.rowid}>
-            {divider && <div className="day-divider"><span>{fmtDate(m.ts)}</span></div>}
+            {divider && <div className="day-divider"><span>{fmtDayHeader(m.ts)}</span></div>}
             <MessageRow m={m} grouped={flags[i] && !divider} highlight={m.rowid === jumpTo} loadRemote={loadRemote} onJump={onJump} />
           </div>
         );

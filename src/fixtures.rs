@@ -220,6 +220,9 @@ pub fn generate(path: &Path, o: &GenOptions) -> Result<(u64, u64)> {
         // Round 2 QA: a few recent messages so "Today at"/"Yesterday at",
         // unknown mentions and custom-emoji placeholders can be checked live.
         // Today/yesterday in America/Chicago (the app's default day boundary).
+        // The fixture is a snapshot: the dates are fixed when gen-fixture runs,
+        // so a fixture generated on an earlier day no longer shows
+        // "Today at"/"Yesterday at". Regenerate it to refresh those dates.
         let chi = crate::tz::TzSpec::Named(chrono_tz::America::Chicago);
         let now = chrono::Utc::now().timestamp_millis();
         let today = chi.midnight_ms(chi.local_date(now));

@@ -181,7 +181,11 @@ impl Qdrant {
     }
 
     pub async fn drop_collection(&self) -> Result<()> {
-        let _ = self.req(reqwest::Method::DELETE, self.c(""))?.send().await?;
+        let r = self.req(reqwest::Method::DELETE, self.c(""))?.send().await?;
+        if r.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(()); // already gone
+        }
+        Self::check(r).await?;
         Ok(())
     }
 

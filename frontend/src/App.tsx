@@ -7,6 +7,13 @@ import { SettingsPanel } from "./components/SettingsPanel";
 import { StatsPanel } from "./components/StatsPanel";
 import { SummariesPanel } from "./components/SummariesPanel";
 import { MdCtxProvider } from "./mdctx";
+import { MemberList } from "./components/MemberList";
+
+/// Keep tab panels mounted (hidden) so their state (Ask answer, date filters,
+/// search results) survives switching tabs.
+function KeepMounted({ show, children }: { show: boolean; children: React.ReactNode }) {
+  return <div className="tab-pane" hidden={!show} style={show ? { display: "contents" } : undefined}>{children}</div>;
+}
 
 type Tab = "chat" | "search" | "analysis" | "summaries" | "stats";
 const TABS: [Tab, string][] = [["chat", "💬 Chat"], ["search", "🔎 Search"], ["analysis", "🧠 Ask"], ["summaries", "📝 Summaries"], ["stats", "📊 Stats"]];
@@ -23,6 +30,8 @@ export default function App() {
   const [jump, setJump] = useState<number | null>(null);
   const [openSum, setOpenSum] = useState<{ level: string; period: string } | null>(null);
   const [settings, setSettings] = useState(false);
+  const [membersOpen, setMembersOpen] = useState(() => { try { return localStorage.getItem("da.members") !== "0"; } catch { return true; } });
+  const toggleMembers = () => setMembersOpen((v) => { try { localStorage.setItem("da.members", v ? "0" : "1"); } catch { /* ignore */ } return !v; });
   const [err, setErr] = useState<string | null>(null);
   useEffect(() => {
     const label = (TABS.find(([t]) => t === tab)?.[1] ?? "").replace(/^\S+\s/, "");
@@ -108,14 +117,20 @@ export default function App() {
           <div className="tabs" role="tablist">
             {TABS.map(([t, label]) => <button key={t} role="tab" aria-selected={tab === t} className={tab === t ? "active" : ""} onClick={() => setTab(t)}>{label}</button>)}
           </div>
+          {tab === "chat" && cid && (
+            <button type="button" className={`icon-btn ${membersOpen ? "active" : ""}`} title={membersOpen ? "Hide member list" : "Show member list"} aria-pressed={membersOpen} onClick={toggleMembers}>👥</button>
+          )}
         </header>
         {err && <div className="error">{err}</div>}
         {!guilds.length && !err && <div className="empty">No chats imported yet. Run <code>./run.sh import /path/to/exports</code>, then reload.</div>}
-        {tab === "chat" && cid && <MessageList channelId={cid} jumpTo={jump} loadRemote={loadRemote} onJump={(r) => jumpTo(r, cid)} />}
-        {tab === "search" && <SearchPanel guilds={guilds} initial={{}} loadRemote={loadRemote} onJump={jumpTo} />}
-        {tab === "analysis" && <AskPanel key={cid} guilds={guilds} initial={filters} openChannel={channel ? { id: channel.id, name: channel.name, dm: guild?.id === "0" } : undefined} cloud={cloud} onJump={jumpTo} onOpenSummary={(ch, level, period) => { setCid(ch); setOpenSum({ level, period }); setTab("summaries"); }} />}
-        {tab === "summaries" && <SummariesPanel channelId={cid ?? undefined} guildId={gid ?? undefined} open={openSum} />}
-        {tab === "stats" && <StatsPanel key={cid} guilds={guilds} initial={filters} cloud={cloud} />}
+        <div className="main-body">
+        <KeepMounted show={tab === "chat"}>{cid && <MessageList channelId={cid} jumpTo={jump} loadRemote={loadRemote} onJump={(r) => jumpTo(r, cid)} />}</KeepMounted>
+        <KeepMounted show={tab === "search"}><SearchPanel guilds={guilds} initial={{}} loadRemote={loadRemote} onJump={jumpTo} /></KeepMounted>
+        <KeepMounted show={tab === "analysis"}><AskPanel key={cid} guilds={guilds} initial={filters} openChannel={channel ? { id: channel.id, name: channel.name, dm: guild?.id === "0" } : undefined} cloud={cloud} onJump={jumpTo} onOpenSummary={(ch, level, period) => { setCid(ch); setOpenSum({ level, period }); setTab("summaries"); }} /></KeepMounted>
+        <KeepMounted show={tab === "summaries"}><SummariesPanel channelId={cid ?? undefined} guildId={gid ?? undefined} open={openSum} /></KeepMounted>
+        <KeepMounted show={tab === "stats"}><StatsPanel key={cid} guilds={guilds} initial={filters} cloud={cloud} /></KeepMounted>
+        {tab === "chat" && cid && membersOpen && <MemberList channelId={cid} loadRemote={loadRemote} />}
+        </div>
       </main>
       {settings && <SettingsPanel health={health} cloud={cloud} channel={channel} onChanged={reload} onClose={() => setSettings(false)} />}
     </div>

@@ -78,6 +78,8 @@ a { color: #00a8fc; }
 .md-h { font-weight: 700; margin: 8px 0 4px; } .md-h1 { font-size: 1.4em; } .md-h2 { font-size: 1.2em; }
 .md-gap { height: 8px; }
 .cite { padding: 0 4px; background: rgba(88,101,242,.3); color: #c9cdfb; font-size: 12px; margin: 0 1px; }
+.cite-group { padding: 0 3px; background: rgba(88,101,242,.3); color: #c9cdfb; font-size: 12px; margin: 0 1px; border-radius: 3px; white-space: nowrap; }
+.cite-num { padding: 0; margin: 0; background: none; color: inherit; font-size: inherit; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
 .panel { flex: 1; overflow-y: auto; padding: 16px 24px; }
 .filters { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 0; font-size: 13px; }
 .hit { background: var(--bg1); border-radius: 6px; margin: 10px 0; padding: 6px 0; cursor: pointer; } .hit:hover { outline: 1px solid var(--accent); }
@@ -114,7 +116,7 @@ a { color: #00a8fc; }
 .msg:hover .msg-toolbar { display: flex; }
 .msg-toolbar button { background: none; padding: 2px 8px; font-size: 14px; color: var(--muted); }
 .msg-toolbar button:hover { color: #fff; }
-.hover-time { display: block; width: 40px; text-align: right; padding-right: 4px; box-sizing: border-box; line-height: 1.375rem; font-size: 11px; }
+.hover-time { display: block; width: 40px; white-space: nowrap; letter-spacing: -0.3px; text-align: right; padding-right: 4px; box-sizing: border-box; line-height: 1.375rem; font-size: 11px; }
 .content .md { display: inline; }
 .content .md > .md-line, .content .md > .md-li, .content .md > .md-quote, .content .md > .md-h { display: inline; }
 .content .md > .md-line::after, .content .md > .md-li::after, .content .md > .md-quote::after, .content .md > .md-h::after { content: "\A"; white-space: pre; }
@@ -141,3 +143,17 @@ a { color: #00a8fc; }
 .model-pick.active { background: var(--accent); color: #fff; }
 .range-note { align-self: center; }
 button.linklike { background: none; border: none; color: var(--accent, #8ea1ff); text-decoration: underline; padding: 0 2px; cursor: pointer; }
+
+.members { width: 240px; flex-shrink: 0; background: var(--bg1); overflow-y: auto; padding: 8px; }
+.member-group { color: var(--muted); font-size: 12px; font-weight: 600; padding: 16px 8px 4px; }
+.member { display: flex; align-items: center; gap: 10px; padding: 4px 8px; border-radius: 4px; }
+.member:hover { background: var(--bg4); }
+.member-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.icon-btn { background: none; font-size: 18px; padding: 2px 8px; opacity: .6; }
+.icon-btn.active, .icon-btn:hover { opacity: 1; }
+.tab-pane[hidden] { display: none !important; }
+.main-body { display: flex; flex: 1; min-height: 0; min-width: 0; }
+.messages, .panel { min-height: 0; min-width: 0; }
+/* No stray gap under a message that ends with a code block or list item. */
+.md-pre:last-child { margin-bottom: 0; }
+.content .md > .md-pre + .md-line:empty { display: none; }

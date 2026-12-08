@@ -8,6 +8,7 @@ export function SettingsPanel({ health, cloud, channel, onChanged, onClose }: { 
   const [msg, setMsg] = useState<string | null>(null);
   const [prune, setPrune] = useState<PruneReport | null>(null);
   const [pruneErr, setPruneErr] = useState<string | null>(null);
+  const [pruneAsk, setPruneAsk] = useState(false);
   const checkPrune = () => { setPruneErr(null); api.prunePreview().then(setPrune).catch((e) => setPruneErr(e.message)); };
   useEffect(() => {
     const load = () => api.embedStatus().then(setEmbed).catch(() => {});
@@ -48,7 +49,7 @@ export function SettingsPanel({ health, cloud, channel, onChanged, onClose }: { 
           <div className="row wrap">
             <button onClick={checkPrune}>Check for unused collections</button>
             {prune && prune.unused.length > 0 && prune.dry_run && (
-              <button className="danger" onClick={() => { if (window.confirm(`Drop ${prune.unused.length} unused Qdrant collection(s)?\n\n${prune.unused.join("\n")}\n\nThey can be rebuilt with ./run.sh embed if you switch back.`)) api.pruneApply().then(setPrune).catch((e) => setPruneErr(e.message)); }}>
+              <button className="danger" onClick={() => setPruneAsk(true)}>
                 Drop {prune.unused.length} unused collection(s)…
               </button>
             )}
@@ -75,6 +76,19 @@ export function SettingsPanel({ health, cloud, channel, onChanged, onClose }: { 
         )}
         {msg && <div className="muted">{msg}</div>}
       </div>
+      {pruneAsk && prune && (
+        <div className="modal-back" onClick={() => setPruneAsk(false)}>
+          <div className="modal" role="dialog" aria-modal="true" aria-label="Drop unused Qdrant collections" onClick={(e) => e.stopPropagation()}>
+            <h3>Drop {prune.unused.length} unused Qdrant collection(s)?</h3>
+            <ul>{prune.unused.map((c) => <li key={c}><code>{c}</code></li>)}</ul>
+            <p className="muted">They can be rebuilt with <code>./run.sh embed</code> if you switch back. The collections in use are kept.</p>
+            <div className="row end">
+              <button onClick={() => setPruneAsk(false)}>Cancel</button>
+              <button className="danger" onClick={() => { setPruneAsk(false); api.pruneApply().then(setPrune).catch((e) => setPruneErr(e.message)); }}>Drop</button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
