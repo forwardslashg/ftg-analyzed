@@ -171,7 +171,7 @@ fn load_rows(tx: &Connection, ch: &str, after_ts: Option<i64>) -> Result<Vec<Row
                 m.has_attachment, m.embeds_json IS NOT NULL, COALESCE(m.type,''), m.reply_to,
                 COALESCE(pa.nickname, pa.name), p.content
          FROM messages m LEFT JOIN authors a ON a.id=m.author_id
-         LEFT JOIN messages p ON p.id=m.reply_to LEFT JOIN authors pa ON pa.id=p.author_id
+         LEFT JOIN messages p ON p.id=m.reply_to AND p.channel_id=m.channel_id LEFT JOIN authors pa ON pa.id=p.author_id
          WHERE m.channel_id=?1 AND m.ts>?2 ORDER BY m.ts, m.rowid",
     )?;
     let it = st.query_map(params![ch, after_ts.unwrap_or(i64::MIN)], |r| {

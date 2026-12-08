@@ -148,12 +148,16 @@ pub fn router(st: AppState) -> Router {
         .route("/imports", get(imports))
         .route("/media/{rowid}/{idx}", get(media));
     let index = dist.join("index.html");
+    let dist_for_guard = dist.clone();
     let load_remote = st.cfg.media.load_remote;
     Router::new()
         .nest("/api", api)
         .fallback_service(ServeDir::new(&dist).not_found_service(ServeFile::new(index)))
         .layer(DefaultBodyLimit::max(1 << 20))
-        .layer(axum::middleware::from_fn(move |req: Request, next: Next| security(req, next, load_remote)))
+        .layer(axum::middleware::from_fn(move |req: Request, next: Next| {
+            let dist = dist_for_guard.clone();
+            async move { security(req, next, load_remote, dist).await }
+        }))
         .with_state(st)
 }
 
@@ -161,26 +165,80 @@ pub fn router(st: AppState) -> Router {
 /// custom header without a CORS preflight, which we never approve.
 pub const CLIENT_HEADER: &str = "x-da-client";
 
-fn host_ok(h: &str) -> bool {
-    let host = if let Some(rest) = h.strip_prefix('[') { rest.split(']').next().unwrap_or("") } else { h.rsplit_once(':').map(|(a, _)| a).unwrap_or(h) };
-    matches!(host, "127.0.0.1" | "localhost" | "::1")
+/// Loopback host check, case-insensitive, ignoring a trailing dot
+/// (`LOCALHOST.`, `[::1]:8484`).
+pub fn host_ok(h: &str) -> bool {
+    let h = h.trim();
+    let host = if let Some(rest) = h.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((inner, after)) if after.is_empty() || (after.starts_with(':') && after[1..].chars().all(|c| c.is_ascii_digit())) => inner,
+            _ => return false,
+        }
+    } else if h.matches(':').count() > 1 {
+        h // bare IPv6 literal without brackets
+    } else {
+        match h.rsplit_once(':') {
+            Some((a, port)) if port.chars().all(|c| c.is_ascii_digit()) => a,
+            Some(_) => return false,
+            None => h,
+        }
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1")
 }
 
 /// DNS-rebinding, CSRF and content-security guard for every request.
-pub async fn security(req: Request, next: Next, load_remote: bool) -> Response {
+/// True if `url_path` resolves (following symlinks) to something outside `dist`.
+pub fn static_escapes(dist: &std::path::Path, url_path: &str) -> bool {
+    let rel = url_path.trim_start_matches('/');
+    let decoded = percent_decode(rel);
+    if decoded.split('/').any(|c| c == "..") || decoded.contains('\\') || decoded.contains('\0') {
+        return true;
+    }
+    let candidate = dist.join(&decoded);
+    let Ok(real) = candidate.canonicalize() else { return false }; // missing -> SPA fallback
+    let Ok(root) = dist.canonicalize() else { return false };
+    !real.starts_with(&root)
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub async fn security(req: Request, next: Next, load_remote: bool, dist: std::path::PathBuf) -> Response {
     let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
     if !host_ok(host) {
         return (StatusCode::MISDIRECTED_REQUEST, "host not allowed").into_response();
     }
     let safe = matches!(*req.method(), Method::GET | Method::HEAD);
     if let Some(origin) = req.headers().get(header::ORIGIN).and_then(|o| o.to_str().ok()) {
-        let o = origin.trim_start_matches("http://");
-        if !(origin.starts_with("http://") && host_ok(o) && o == host) {
+        let o = origin.strip_prefix("http://").unwrap_or("");
+        if !(origin.starts_with("http://") && host_ok(o) && o.eq_ignore_ascii_case(host)) {
             return (StatusCode::FORBIDDEN, "cross-origin request refused").into_response();
         }
     }
     if !safe && req.headers().get(CLIENT_HEADER).is_none() {
         return (StatusCode::FORBIDDEN, "missing x-da-client header").into_response();
+    }
+    // I5: static files must stay inside frontend/dist even through symlinks.
+    if safe && !req.uri().path().starts_with("/api/") {
+        if static_escapes(&dist, req.uri().path()) {
+            return (StatusCode::NOT_FOUND, "not found").into_response();
+        }
     }
     let mut resp = next.run(req).await;
     let h = resp.headers_mut();

@@ -54,7 +54,7 @@ const SELECT: &str = "SELECT m.rowid, m.id, m.channel_id, COALESCE(ch.name,''), 
 FROM messages m
 LEFT JOIN channels ch ON ch.id=m.channel_id
 LEFT JOIN authors a ON a.id=m.author_id
-LEFT JOIN messages r ON r.id=m.reply_to
+LEFT JOIN messages r ON r.id=m.reply_to AND r.channel_id=m.channel_id
 LEFT JOIN authors ra ON ra.id=r.author_id";
 
 fn j(s: Option<String>) -> Value {

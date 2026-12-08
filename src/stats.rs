@@ -233,7 +233,7 @@ pub fn compute(c: &Connection, f: &Filters, tz_offset_secs: i64, bucket: Option<
     s.reply_pairs = c
         .prepare(&format!(
             "SELECT m.author_id, COALESCE(a.nickname,a.name,m.author_id), t.author_id, COALESCE(ta.nickname,ta.name,t.author_id), COUNT(*)
-             FROM messages m JOIN messages t ON t.id=m.reply_to
+             FROM messages m JOIN messages t ON t.id=m.reply_to AND t.channel_id=m.channel_id
              LEFT JOIN authors a ON a.id=m.author_id LEFT JOIN authors ta ON ta.id=t.author_id
              WHERE {w} AND m.author_id<>t.author_id GROUP BY m.author_id, t.author_id ORDER BY 5 DESC LIMIT 20"
         ))?

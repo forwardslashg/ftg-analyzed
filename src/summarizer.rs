@@ -344,13 +344,24 @@ impl Summarizer {
             body.trim()
         );
         let path = self.summary_path(&guild, &chname, &job.channel_id, &job.level, &job.period);
-        crate::db::make_private_dir(&self.cfg.summaries_dir())?;
+        let root = self.cfg.summaries_dir();
+        crate::db::make_private_dir(&root)?;
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d)?;
+            // I4: every summary subfolder 700, files 600.
+            let mut cur = d.to_path_buf();
+            while cur.starts_with(&root) {
+                crate::db::make_private_dir(&cur)?;
+                if cur == root || !cur.pop() {
+                    break;
+                }
+            }
         }
         let tmp = path.with_extension("md.tmp");
         std::fs::write(&tmp, &md)?;
+        crate::db::make_private_file(&tmp)?;
         std::fs::rename(&tmp, &path)?;
+        crate::db::make_private_file(&path)?;
         let mut c = self.db.conn()?;
         let tx = c.transaction()?;
         tx.execute(

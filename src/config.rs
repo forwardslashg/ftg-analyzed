@@ -276,6 +276,16 @@ impl Config {
                     main.display()
                 );
             }
+            if let Some(provs) = v.get("cloud").and_then(|c| c.get("providers")).and_then(|p| p.as_table()) {
+                for (name, pv) in provs {
+                    if pv.get("api_key").is_some() || pv.get("key").is_some() {
+                        anyhow::bail!(
+                            "{}: [cloud.providers.{name}] contains an API key. Put keys under [cloud.keys] in config.local.toml (chmod 600) or use env vars.",
+                            main.display()
+                        );
+                    }
+                }
+            }
             if v.get("qdrant").and_then(|c| c.get("api_key")).is_some() {
                 anyhow::bail!("{}: qdrant.api_key may only be set in config.local.toml or QDRANT_API_KEY", main.display());
             }

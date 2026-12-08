@@ -141,3 +141,31 @@ async fn busy_day_uses_map_reduce() {
     s.run_job(&job).await.unwrap();
     assert!(counters.chat.load(Ordering::SeqCst) >= 3, "parts + merge");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn summary_files_and_folders_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_d, _cfg, db, _cnt) = with_mock().await;
+    import_paths(&db, &[fixtures().join("tiny.json")]);
+    let s = Summarizer::new(_cfg.clone(), db.clone(), Default::default());
+    s.startup().unwrap();
+    s.run(true, None).await.unwrap();
+    let root = _cfg.summaries_dir();
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let mut files = 0;
+    let mut stack = vec![root.clone()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap().filter_map(|e| e.ok()) {
+            let p = e.path();
+            if p.is_dir() {
+                assert_eq!(mode(&p), 0o700, "{}", p.display());
+                stack.push(p);
+            } else {
+                files += 1;
+                assert_eq!(mode(&p), 0o600, "{}", p.display());
+            }
+        }
+    }
+    assert!(files > 0);
+}

@@ -2,6 +2,7 @@
 # ./run.sh [serve|import <paths..>|embed [--rebuild]|summarize [--pause|--resume|--plan-only]|status|
 #           delete-chat <channel_id>|bench-embed [--sample N]|gen-fixture ...|mock-serve|qdrant|stop]
 set -euo pipefail
+umask 077   # data, logs and summaries are private (700/600)
 cd "$(dirname "$0")"
 BIN=./target/release/discord-analyzer
 [ -x "$BIN" ] || BIN=./target/debug/discord-analyzer
@@ -13,7 +14,9 @@ if [ -s data/secrets/qdrant.key ]; then
   export QDRANT_API_KEY
 fi
 
-qdrant_up() { curl -fsS -o /dev/null -H "api-key: ${QDRANT_API_KEY:-}" http://127.0.0.1:6333/collections 2>/dev/null; }
+# I6: the key goes to curl through stdin (-H @-), never on the command line
+# where `ps` could show it.
+qdrant_up() { printf 'api-key: %s\n' "${QDRANT_API_KEY:-}" | curl -fsS -o /dev/null -H @- http://127.0.0.1:6333/collections 2>/dev/null; }
 ensure_qdrant() {
   qdrant_up && return 0
   [ -x bin/qdrant ] || { echo "bin/qdrant missing: run ./setup.sh"; exit 1; }

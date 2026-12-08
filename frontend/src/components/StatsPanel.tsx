@@ -65,7 +65,7 @@ export function StatsPanel({ guilds, initial, cloud }: { guilds: Guild[]; initia
     return () => { stale = true; };
   }, [JSON.stringify(f), bucket]);
   const narrate = async () => {
-    if (!(await confirm(provider, "Aggregate statistics (counts, names, top words/emojis; no message text) for this scope will be sent to write a narrative."))) return;
+    if (!(await confirm(provider, "The statistics digest for this scope will be sent to write a narrative. It contains counts, activity by period, peak hours, response times, the names of the top authors and reply pairs, and the top 25 words and emojis. It contains no message text."))) return;
     setBusy(true);
     try { const r = await api.narrative(f, provider, provider !== "local"); setNarr({ text: r.narrative, provider: r.provider, left: r.left_machine }); }
     catch (e: any) { setErr(e.message); } finally { setBusy(false); }
