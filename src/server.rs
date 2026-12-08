@@ -104,7 +104,14 @@ where
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
         match Json::<T>::from_request(req, state).await {
             Ok(Json(v)) => Ok(Js(v)),
-            Err(e) => Err(friendly_rejection("request body", &e.body_text())),
+            Err(e) => {
+                let status = e.status();
+                let mut err = friendly_rejection("request body", &e.body_text());
+                if status == StatusCode::PAYLOAD_TOO_LARGE || status == StatusCode::UNSUPPORTED_MEDIA_TYPE {
+                    err.0 = status;
+                }
+                Err(err)
+            }
         }
     }
 }
