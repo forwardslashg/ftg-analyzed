@@ -1,7 +1,7 @@
 //! HTTP API + static frontend. Binds to 127.0.0.1 by default.
 
 use axum::{
-    extract::{DefaultBodyLimit, Path, Query, Request, State},
+    extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Path, Query, Request, State},
     http::{header, HeaderValue, Method, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -66,6 +66,45 @@ impl From<AskError> for ApiError {
             AskError::Llm(l) => l.into(),
             AskError::Other(o) => o.into(),
             AskError::Sql(o) => o.into(),
+        }
+    }
+}
+
+
+fn friendly_rejection(kind: &str, detail: &str) -> ApiError {
+    // Raw serde text ("invalid type: string ...") is not useful to people.
+    let detail = detail.replace("Failed to deserialize query string: ", "").replace("Failed to deserialize the JSON body into the target type: ", "");
+    ApiError(StatusCode::BAD_REQUEST, format!("Could not read the {kind}: {detail}. Check the filter values (dates are sent as milliseconds, yes/no flags as true/false)."))
+}
+
+/// `Query` that reports errors as JSON `{error}` with a readable message.
+pub struct Qs<T>(pub T);
+impl<T, S> FromRequestParts<S> for Qs<T>
+where
+    T: serde::de::DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+    async fn from_request_parts(parts: &mut axum::http::request::Parts, state: &S) -> Result<Self, Self::Rejection> {
+        match Query::<T>::from_request_parts(parts, state).await {
+            Ok(Query(v)) => Ok(Qs(v)),
+            Err(e) => Err(friendly_rejection("request parameters", &e.body_text())),
+        }
+    }
+}
+
+/// `Json` that reports errors as JSON `{error}` with a readable message.
+pub struct Js<T>(pub T);
+impl<T, S> FromRequest<S> for Js<T>
+where
+    T: serde::de::DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        match Json::<T>::from_request(req, state).await {
+            Ok(Json(v)) => Ok(Js(v)),
+            Err(e) => Err(friendly_rejection("request body", &e.body_text())),
         }
     }
 }
@@ -211,7 +250,7 @@ async fn guilds(State(s): State<AppState>) -> R<Value> {
     ))
 }
 
-async fn messages(State(s): State<AppState>, Path(id): Path<String>, Query(q): Query<PageQuery>) -> R<Value> {
+async fn messages(State(s): State<AppState>, Path(id): Path<String>, Qs(q): Qs<PageQuery>) -> R<Value> {
     let db = s.db.clone();
     Ok(Json(blocking(move || Ok(json!(channel_page(&db.conn()?, &id, &q)?))).await?))
 }
@@ -233,7 +272,7 @@ struct AuthorsQ {
     q: Option<String>,
     channel: Option<String>,
 }
-async fn authors(State(s): State<AppState>, Query(q): Query<AuthorsQ>) -> R<Value> {
+async fn authors(State(s): State<AppState>, Qs(q): Qs<AuthorsQ>) -> R<Value> {
     let db = s.db.clone();
     Ok(Json(
         blocking(move || {
@@ -256,7 +295,7 @@ async fn authors(State(s): State<AppState>, Query(q): Query<AuthorsQ>) -> R<Valu
     ))
 }
 
-async fn search_h(State(s): State<AppState>, Query(q): Query<SearchRequest>) -> R<Value> {
+async fn search_h(State(s): State<AppState>, Qs(q): Qs<SearchRequest>) -> R<Value> {
     Ok(Json(json!(search(&s.cfg, &s.db, &q).await?)))
 }
 
@@ -265,9 +304,10 @@ struct StatsQ {
     #[serde(flatten)]
     f: Filters,
     bucket: Option<String>,
+    #[serde(default, deserialize_with = "crate::db::lenient::opt_i64")]
     tz_offset_secs: Option<i64>,
 }
-async fn stats_h(State(s): State<AppState>, Query(q): Query<StatsQ>) -> R<Value> {
+async fn stats_h(State(s): State<AppState>, Qs(q): Qs<StatsQ>) -> R<Value> {
     let db = s.db.clone();
     let off = q.tz_offset_secs.unwrap_or(s.cfg.tz_offset_secs());
     Ok(Json(blocking(move || Ok(json!(crate::stats::compute(&db.conn()?, &q.f, off, q.bucket.as_deref())?))).await?))
@@ -281,7 +321,7 @@ struct NarrativeReq {
     #[serde(default)]
     confirm_cloud: bool,
 }
-async fn narrative(State(s): State<AppState>, Json(r): Json<NarrativeReq>) -> R<Value> {
+async fn narrative(State(s): State<AppState>, Js(r): Js<NarrativeReq>) -> R<Value> {
     let mut f = r.filters.clone();
     let provider = {
         let c = s.db.conn()?;
@@ -301,7 +341,7 @@ async fn narrative(State(s): State<AppState>, Json(r): Json<NarrativeReq>) -> R<
     Ok(Json(json!({"narrative": text, "provider": provider.label(), "left_machine": !provider.is_local(), "digest": digest})))
 }
 
-async fn ask_h(State(s): State<AppState>, Json(r): Json<AskRequest>) -> R<Value> {
+async fn ask_h(State(s): State<AppState>, Js(r): Js<AskRequest>) -> R<Value> {
     Ok(Json(json!(ask(&s.cfg, &s.db, r).await?)))
 }
 
@@ -311,7 +351,7 @@ struct SumQ {
     level: Option<String>,
     guild: Option<String>,
 }
-async fn summaries(State(s): State<AppState>, Query(q): Query<SumQ>) -> R<Value> {
+async fn summaries(State(s): State<AppState>, Qs(q): Qs<SumQ>) -> R<Value> {
     let db = s.db.clone();
     Ok(Json(
         blocking(move || {
@@ -344,7 +384,7 @@ struct SumItemQ {
     level: String,
     period: String,
 }
-async fn summary_item(State(s): State<AppState>, Query(q): Query<SumItemQ>) -> R<Value> {
+async fn summary_item(State(s): State<AppState>, Qs(q): Qs<SumItemQ>) -> R<Value> {
     let db = s.db.clone();
     Ok(Json(
         blocking(move || {
@@ -429,7 +469,7 @@ async fn cloud_status(State(s): State<AppState>) -> R<Value> {
 struct OptIn {
     enabled: bool,
 }
-async fn cloud_optin(State(s): State<AppState>, Path(ch): Path<String>, Json(b): Json<OptIn>) -> R<Value> {
+async fn cloud_optin(State(s): State<AppState>, Path(ch): Path<String>, Js(b): Js<OptIn>) -> R<Value> {
     privacy::set_opt_in(&s.db.conn()?, &ch, b.enabled)?;
     Ok(Json(json!({"channel": ch, "enabled": b.enabled})))
 }

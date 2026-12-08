@@ -106,3 +106,4 @@ a { color: #00a8fc; }
 .bars { display: flex; flex-direction: column; gap: 3px; font-size: 12px; }
 .bar-row { display: grid; grid-template-columns: 130px 1fr 44px; gap: 6px; align-items: center; }
 .bar-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .bar { background: var(--bg0); height: 10px; border-radius: 3px; overflow: hidden; } .bar div { height: 100%; background: var(--accent); } .bar-n { text-align: right; color: var(--muted); }
+.inline-error { padding: 6px 10px; margin: 6px 0; }

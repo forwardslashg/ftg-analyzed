@@ -56,7 +56,14 @@ export function StatsPanel({ guilds, initial, cloud }: { guilds: Guild[]; initia
   const [narr, setNarr] = useState<{ text: string; provider: string; left: boolean } | null>(null);
   const [busy, setBusy] = useState(false);
   const { confirm, modal } = useCloudConfirm();
-  useEffect(() => { setS(null); setErr(null); api.stats(f, bucket || undefined).then(setS).catch((e) => setErr(e.message)); }, [JSON.stringify(f), bucket]);
+  // Keep showing the last good stats if a new request fails; the error is a
+  // small inline note, not a replacement for the whole page.
+  useEffect(() => {
+    let stale = false;
+    setErr(null);
+    api.stats(f, bucket || undefined).then((v) => { if (!stale) setS(v); }).catch((e) => { if (!stale) setErr(e.message); });
+    return () => { stale = true; };
+  }, [JSON.stringify(f), bucket]);
   const narrate = async () => {
     if (!(await confirm(provider, "Aggregate statistics (counts, names, top words/emojis; no message text) for this scope will be sent to write a narrative."))) return;
     setBusy(true);
@@ -74,7 +81,7 @@ export function StatsPanel({ guilds, initial, cloud }: { guilds: Guild[]; initia
         <button onClick={narrate} disabled={busy || !s}>{busy ? "Writing…" : "✨ AI narrative"}</button>
       </div>
       <CloudWarning provider={provider} />
-      {err && <div className="error">{err}</div>}
+      {err && <div className="error inline-error">Couldn't update stats: {err}{s ? " Showing the previous results." : ""}</div>}
       {!s && !err && <div className="muted center">Crunching…</div>}
       {narr && <div className="card"><div className="row"><Badge provider={narr.left ? narr.provider.replace(/^cloud:([^:]+).*/, "cloud:$1") : "local"} /><span className="muted small">{narr.provider}</span></div><Markdown text={narr.text} /></div>}
       {s && (

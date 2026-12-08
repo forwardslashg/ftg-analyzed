@@ -179,10 +179,62 @@ pub struct Filters {
     pub channels_in: Option<Vec<String>>,
     pub author: Option<String>,
     /// Unix ms, inclusive.
+    #[serde(default, deserialize_with = "lenient::opt_i64")]
     pub from: Option<i64>,
     /// Unix ms, exclusive.
+    #[serde(default, deserialize_with = "lenient::opt_i64")]
     pub to: Option<i64>,
+    #[serde(default, deserialize_with = "lenient::opt_bool")]
     pub has_attachment: Option<bool>,
+}
+
+/// Query strings carry every value as text, and `#[serde(flatten)]` hands
+/// them to the inner struct as strings, so numbers and bools must accept
+/// strings too (JSON bodies still send real numbers/bools).
+pub mod lenient {
+    use serde::{Deserialize, Deserializer};
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Num {
+        I(i64),
+        F(f64),
+        S(String),
+    }
+
+    pub fn opt_i64<'de, D: Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error> {
+        match Option::<Num>::deserialize(d)? {
+            None => Ok(None),
+            Some(Num::I(i)) => Ok(Some(i)),
+            Some(Num::F(f)) if f.is_finite() && f.fract() == 0.0 => Ok(Some(f as i64)),
+            Some(Num::F(_)) => Err(serde::de::Error::custom("expected a whole number of milliseconds")),
+            Some(Num::S(s)) if s.trim().is_empty() => Ok(None),
+            Some(Num::S(s)) => s.trim().parse::<i64>().map(Some).map_err(|_| serde::de::Error::custom(format!("expected a number, got {s:?}"))),
+        }
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Bool {
+        B(bool),
+        S(String),
+        I(i64),
+    }
+
+    pub fn opt_bool<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+        match Option::<Bool>::deserialize(d)? {
+            None => Ok(None),
+            Some(Bool::B(b)) => Ok(Some(b)),
+            Some(Bool::I(i)) if i == 0 || i == 1 => Ok(Some(i == 1)),
+            Some(Bool::I(i)) => Err(serde::de::Error::custom(format!("expected true or false, got {i}"))),
+            Some(Bool::S(s)) => match s.trim().to_ascii_lowercase().as_str() {
+                "" => Ok(None),
+                "true" | "1" | "yes" | "on" => Ok(Some(true)),
+                "false" | "0" | "no" | "off" => Ok(Some(false)),
+                _ => Err(serde::de::Error::custom(format!("expected true or false, got {s:?}"))),
+            },
+        }
+    }
 }
 
 impl Filters {

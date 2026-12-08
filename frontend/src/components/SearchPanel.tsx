@@ -14,7 +14,7 @@ export function SearchPanel({ guilds, initial, loadRemote, onJump }: { guilds: G
     e?.preventDefault();
     if (!q.trim()) return;
     setBusy(true); setErr(null);
-    try { setRes(await api.search(q, f, mode)); } catch (x: any) { setErr(x.message); } finally { setBusy(false); }
+    try { setRes(await api.search(q, f, mode)); } catch (x: any) { setRes(null); setErr(x.message); } finally { setBusy(false); }
   };
   return (
     <div className="panel">

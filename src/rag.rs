@@ -78,7 +78,7 @@ pub async fn ask(cfg: &Config, db: &Db, req: AskRequest) -> Result<AskResponse, 
     };
     let off = cfg.tz_offset_secs();
     let k = req.k.unwrap_or(10).clamp(1, 30);
-    let sr = search(cfg, db, &SearchRequest { q: req.question.clone(), filters: filters.clone(), mode: None, limit: Some(k) }).await?;
+    let sr = search(cfg, db, &SearchRequest { q: req.question.clone(), filters: filters.clone(), mode: None, limit: Some(k as i64) }).await?;
     let mut warnings = sr.warnings.clone();
     let budget = ((cfg.ollama.num_ctx as usize) * 5 / 2).clamp(4000, 24000);
     let mut used = 0usize;

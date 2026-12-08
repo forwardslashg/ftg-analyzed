@@ -24,7 +24,8 @@ pub struct SearchRequest {
     pub filters: Filters,
     /// hybrid (default) | keyword | semantic
     pub mode: Option<String>,
-    pub limit: Option<usize>,
+    #[serde(default, deserialize_with = "crate::db::lenient::opt_i64")]
+    pub limit: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -156,7 +157,7 @@ pub async fn semantic_chunks(cfg: &Config, q: &str, f: &Filters, limit: usize) -
 }
 
 pub async fn search(cfg: &Config, db: &Db, req: &SearchRequest) -> Result<SearchResponse> {
-    let limit = req.limit.unwrap_or(25).clamp(1, 100);
+    let limit = req.limit.unwrap_or(25).clamp(1, 100) as usize;
     let mode = req.mode.as_deref().unwrap_or("hybrid");
     let mut resp = SearchResponse::default();
     let kw = if mode != "semantic" {
