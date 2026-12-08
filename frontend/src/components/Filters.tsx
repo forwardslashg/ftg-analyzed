@@ -3,6 +3,19 @@ import { api, dayStartMs, type Filters, type Guild } from "../api";
 
 export type Scope = "channel" | "guild" | "all";
 
+/** From is inclusive, To exclusive (start of the day after the chosen To date). */
+export function reversedRange(f: Filters): boolean {
+  return f.from != null && f.to != null && f.from >= f.to;
+}
+
+export function swapRange(f: Filters): Filters {
+  if (f.from == null || f.to == null) return f;
+  const day = 86400000;
+  // from = start of From day; to = start of the day after To day.
+  // Swapped: From = old To day, To = old From day.
+  return { ...f, from: f.to - day, to: f.from + day };
+}
+
 export function FilterBar({ guilds, value, onChange, showAttach = true }: { guilds: Guild[]; value: Filters; onChange: (f: Filters) => void; showAttach?: boolean }) {
   const [authors, setAuthors] = useState<{ id: string; name: string; nickname?: string; messages: number }[]>([]);
   useEffect(() => { api.authors(value.channel).then(setAuthors).catch(() => setAuthors([])); }, [value.channel]);
@@ -24,6 +37,12 @@ export function FilterBar({ guilds, value, onChange, showAttach = true }: { guil
       </select>
       <label>From <input type="date" value={iso(value.from)} onChange={(e) => onChange({ ...value, from: dayStartMs(e.target.value) })} /></label>
       <label>To <input type="date" value={iso(value.to ? value.to - 86400000 : undefined)} onChange={(e) => { const s = dayStartMs(e.target.value); onChange({ ...value, to: s ? s + 86400000 : undefined }); }} /></label>
+      {reversedRange(value) && (
+        <span className="warn small range-note" role="status">
+          From is after To, so nothing can match.{" "}
+          <button type="button" className="linklike" onClick={() => onChange(swapRange(value))}>Swap dates</button>
+        </span>
+      )}
       {showAttach && <label><input type="checkbox" checked={!!value.has_attachment} onChange={(e) => onChange({ ...value, has_attachment: e.target.checked || undefined })} /> has attachment</label>}
     </div>
   );

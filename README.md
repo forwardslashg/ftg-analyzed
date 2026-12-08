@@ -116,7 +116,8 @@ If it shows a CPU/GPU split, the model doesn't fit in VRAM:
 | `bench-embed [--sample 5000]` | measures embedding throughput and projects the time for the full run |
 | `gen-fixture --out DIR [--set-scale N] [--size-mb N]` | writes **synthetic** DCE exports |
 | `mock-serve` | no GPU needed: runs a fake Ollama on :11435, embeds, then serves (for testing and demos) |
-| `qdrant` / `stop` | starts or stops the bundled Qdrant |
+| `qdrant` / `stop` | starts the bundled Qdrant; `stop` stops only the Qdrant that this `run.sh` started (the pid in `data/qdrant/qdrant.pid` must be a live qdrant using this repo's `data/qdrant/config.yaml`) |
+| `prune [--yes]` | lists this app's unused Qdrant collections (older embedding models or dimensions); `--yes` drops them (also in Settings → Old Qdrant collections) |
 
 ## Architecture
 
@@ -222,6 +223,10 @@ axum server (127.0.0.1 only) ──▶ /api/* + React/Vite SPA (frontend/dist)
 Fixed after the security review of commit `98439cf`. Each item has a regression test.
 
 - **M1 `/api/media`:** only serves files inside an import root that the user actually passed and that imported successfully. The root is recorded in SQLite (`import_files.root`, `import_roots`). Both the candidate and the root are canonicalized, so symlink escapes are refused. An export-supplied `localPath` is ignored; `localPath` is only derived from a safe relative, non-remote attachment url. A `localPath` whose url is remote (`http://`, `https://`, `//`) is treated as remote. Responses are limited to an image/audio/video type allowlist with `nosniff`.
+
+  **Round 2 (duplicate-content imports):** importing an identical copy from another folder no longer records that folder as a media root. `/api/media` now checks each attachment against the roots of the successful imports of **its own channel** (`import_roots` joined with `import_files.channel_id`), not the union of all roots. Tests cover the duplicate case (including a legacy row whose hash is backfilled), a root from another channel, prefix siblings (`exports` vs `exports-evil`), encoded `..`, and Windows/UNC paths.
+- **Old databases:** the v2 migration backfills `import_roots` from `import_files.root` of successful imports. Imports from drafts that never recorded a root get none, so their local media returns 404 until that export is imported again (an "unchanged" re-import records the root).
+- **Catalog cache:** written atomically and privately: a temp file created with `create_new` and mode 600, then renamed into place, so a planted symlink is never followed or written through.
 - **L1:** `Ollama::health()` applies the loopback guard.
 - **L2:** loopback checks parse the URL with the `url` crate, accept only http(s), reject URLs with a username or password (`http://localhost:80@host/`), and check the parsed host.
 - **L3:** delete-chat removes `*.md.tmp` files and emptied summary folders.
@@ -229,7 +234,8 @@ Fixed after the security review of commit `98439cf`. Each item has a regression 
 - **L5:** each JSON message element is capped (8 MB) while streaming.
 - **L6:** every outbound HTTP client (Qdrant, Ollama, cloud providers, model catalog) uses `redirect(Policy::none())` and ignores environment proxies, so `api-key` / `x-api-key` / `x-goog-api-key` / Bearer headers can't be carried to another host.
 - **I1:** delete-chat clears the chat from every embedding model's Qdrant collections. **I2:** reply parents resolve only within the same channel. **I3:** the cloud confirmation for the stats narrative lists the author names and top words it will send. **I4:** summary folders are 700 and files 600. **I5:** static files can't escape `frontend/dist` through symlinks. **I6:** `run.sh` passes the Qdrant key to curl on stdin (`-H @-`), not on the command line. **I7:** the Host check is case-insensitive. **swap (d):** an `api_key` under `[cloud.providers.*]` in `config.toml` is refused.
-- Bad query strings and bodies (for example filter values) return JSON `{"error": "…"}` with a readable message instead of raw serde text; 413/415 are kept for oversized or non-JSON bodies.
+- Bad query strings and bodies (for example filter values) return JSON `{"error": "…"}` with a readable message instead of raw serde text; 413/415 are kept for oversized or non-JSON bodies. `messages?limit=abc` and `/api/messages/abc` too. `has_attachment` accepts only `true` or `false`.
+- `run.sh stop` only stops the Qdrant started by this `run.sh` (see the command table).
 
 ## Config
 

@@ -76,6 +76,8 @@ export const api = {
   cloud: () => req<CloudStatus>("GET", "/api/cloud"),
   optIn: (ch: string, enabled: boolean) => req<any>("POST", `/api/cloud/optin/${encodeURIComponent(ch)}`, { enabled }),
   deleteChat: (ch: string) => req<any>("DELETE", `/api/channels/${encodeURIComponent(ch)}`),
+  prunePreview: () => req<PruneReport>("GET", "/api/qdrant/prune"),
+  pruneApply: () => req<PruneReport>("POST", "/api/qdrant/prune", { confirm: true }),
   settings: () => req<Settings>("GET", "/api/settings"),
   saveSettings: (patch: SettingsPatch) => req<Settings>("POST", "/api/settings", patch),
   cloudModels: (q: { provider?: string; q?: string; refresh?: boolean }) => req<CatalogResponse>("GET", `/api/cloud/models${qs(q)}`),
@@ -91,6 +93,7 @@ export type Settings = {
   cloud: { enabled: boolean; default_provider: string; providers: SettingsProvider[] };
   timezone_change?: { rebuilt?: boolean; jobs_changed?: number; summaries_removed?: number; files_removed?: number } | null;
 };
+export type PruneReport = { current: string[]; unused: string[]; dropped: string[]; dry_run: boolean };
 export type SettingsPatch = {
   timezone?: string;
   rebuild_summaries?: boolean;

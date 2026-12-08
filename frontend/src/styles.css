@@ -139,3 +139,5 @@ a { color: #00a8fc; }
 .model-pick { display: block; width: 100%; text-align: left; background: none; border: none; border-radius: 0; padding: 4px 8px; }
 .model-pick:hover { background: rgba(255,255,255,.06); }
 .model-pick.active { background: var(--accent); color: #fff; }
+.range-note { align-self: center; }
+button.linklike { background: none; border: none; color: var(--accent, #8ea1ff); text-decoration: underline; padding: 0 2px; cursor: pointer; }

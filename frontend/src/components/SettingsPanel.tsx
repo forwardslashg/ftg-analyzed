@@ -1,11 +1,14 @@
 import { useEffect, useState } from "react";
-import { api, type Channel, type CloudStatus, type Health } from "../api";
+import { api, type Channel, type CloudStatus, type Health, type PruneReport } from "../api";
 import { ModelSettings } from "./ModelSettings";
 
 export function SettingsPanel({ health, cloud, channel, onChanged, onClose }: { health: Health | null; cloud: CloudStatus | null; channel?: Channel; onChanged: () => void; onClose: () => void }) {
   const [embed, setEmbed] = useState<any>(null);
   const [confirmName, setConfirmName] = useState("");
   const [msg, setMsg] = useState<string | null>(null);
+  const [prune, setPrune] = useState<PruneReport | null>(null);
+  const [pruneErr, setPruneErr] = useState<string | null>(null);
+  const checkPrune = () => { setPruneErr(null); api.prunePreview().then(setPrune).catch((e) => setPruneErr(e.message)); };
   useEffect(() => {
     const load = () => api.embedStatus().then(setEmbed).catch(() => {});
     load();
@@ -21,7 +24,7 @@ export function SettingsPanel({ health, cloud, channel, onChanged, onClose }: { 
           <div>Ollama {health?.ollama.ok ? "🟢" : "🔴"} <span className="muted">{health?.ollama.url}</span> · chat <code>{health?.ollama.chat_model}</code> · embed <code>{health?.ollama.embed_model}</code></div>
           <div>Qdrant {health?.qdrant.ok ? "🟢" : "🔴"} <span className="muted">{health?.qdrant.url}</span></div>
         </section>
-        <ModelSettings />
+        <ModelSettings onSaved={onChanged} />
         <section>
           <h4>Embeddings (semantic search)</h4>
           <div>{embed ? `${embed.embedded_chunks}/${embed.total_chunks} points embedded · ${embed.model}` : "…"} {embed?.running && "· running"}</div>
@@ -38,6 +41,27 @@ export function SettingsPanel({ health, cloud, channel, onChanged, onClose }: { 
               <span>Allow cloud AI for <b>#{channel.name}</b>. Text from this chat may then be sent to a cloud provider <i>when you confirm a request</i>.</span>
             </label>
           ) : <div className="muted">Open a chat to change its cloud opt-in.</div>}
+        </section>
+        <section>
+          <h4>Old Qdrant collections</h4>
+          <div className="muted small">Collections left over from earlier embedding models or dimensions. Only this app's collections are listed; the current pair is kept.</div>
+          <div className="row wrap">
+            <button onClick={checkPrune}>Check for unused collections</button>
+            {prune && prune.unused.length > 0 && prune.dry_run && (
+              <button className="danger" onClick={() => { if (window.confirm(`Drop ${prune.unused.length} unused Qdrant collection(s)?\n\n${prune.unused.join("\n")}\n\nThey can be rebuilt with ./run.sh embed if you switch back.`)) api.pruneApply().then(setPrune).catch((e) => setPruneErr(e.message)); }}>
+                Drop {prune.unused.length} unused collection(s)…
+              </button>
+            )}
+          </div>
+          {prune && (
+            <div className="small">
+              <div>In use: {prune.current.map((c) => <code key={c}>{c} </code>)}</div>
+              {prune.dry_run
+                ? <div>{prune.unused.length ? <>Unused: {prune.unused.map((c) => <code key={c}>{c} </code>)}</> : "No unused collections."}</div>
+                : <div>Dropped: {prune.dropped.length ? prune.dropped.join(", ") : "nothing"}</div>}
+            </div>
+          )}
+          {pruneErr && <div className="error small">{pruneErr}</div>}
         </section>
         {channel && (
           <section>

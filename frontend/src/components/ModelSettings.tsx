@@ -7,7 +7,7 @@ const TIMEZONES = [
 ];
 
 /** Local models, embedding size, day-boundary timezone and the default cloud provider. */
-export function ModelSettings() {
+export function ModelSettings({ onSaved }: { onSaved?: () => void } = {}) {
   const [s, setS] = useState<Settings | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
@@ -35,6 +35,7 @@ export function ModelSettings() {
       const v = await api.saveSettings(patch);
       setS(v);
       setPendingTz(null);
+      onSaved?.();
       const tc = v.timezone_change;
       setMsg(tc?.rebuilt ? `Saved. Summaries re-planned for ${v.timezone.value}: ${tc.summaries_removed ?? 0} old summaries removed.` : ok);
       return v;
@@ -50,7 +51,7 @@ export function ModelSettings() {
     try {
       await save({ timezone: want }, `Timezone set to ${want}`);
     } catch (e: any) {
-      if (/rebuild summaries/i.test(e.message)) setPendingTz({ tz: want, reason: e.message });
+      if (e.status === 409 || /rebuild summaries/i.test(e.message)) setPendingTz({ tz: want, reason: e.message });
     }
   };
 
@@ -107,7 +108,7 @@ export function ModelSettings() {
           </div>
         )}
       </section>
-      <CloudModelSettings s={s} onSaved={(v) => setS(v)} />
+      <CloudModelSettings s={s} onSaved={(v) => { setS(v); onSaved?.(); }} />
       {err && <div className="error small">{err}</div>}
       {msg && <div className="muted small">{msg}</div>}
     </>
@@ -170,10 +171,15 @@ function CloudModelSettings({ s, onSaved }: { s: Settings; onSaved: (s: Settings
       )}
       <div className="row wrap">
         <input className="grow" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search models…" aria-label="Search cloud models" />
-        <button disabled={busy} onClick={() => { setBusy(true); api.cloudModels({ provider: prov, q, refresh: true }).then(setCat).catch((e) => setErr(e.message)).finally(() => setBusy(false)); }}>
+        <button disabled={busy || !s.cloud.enabled} title={s.cloud.enabled ? undefined : "Cloud AI is off"} onClick={() => { setBusy(true); api.cloudModels({ provider: prov, q, refresh: true }).then(setCat).catch((e) => setErr(e.message)).finally(() => setBusy(false)); }}>
           Load model list from {prov}
         </button>
       </div>
+      {!s.cloud.enabled && (
+        <div className="muted small" data-testid="catalog-disabled">
+          “Load model list” is disabled because cloud AI is off: downloading the list is a request to {prov}. Turn on <code>cloud.enabled</code> in config.local.toml to use it, or type a model id below.
+        </div>
+      )}
       {cat?.note && <div className="warn small">{cat.note}</div>}
       {cat && cat.source !== "none" && (
         <div className="muted small">

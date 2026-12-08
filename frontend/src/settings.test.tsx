@@ -35,7 +35,7 @@ describe("Settings: models, timezone, cloud catalog", () => {
     const calls = mockFetch((url, init) => {
       if (url.startsWith("/api/settings") && init?.method === "POST") {
         const b = JSON.parse(String(init.body));
-        if (b.timezone === "UTC" && !b.rebuild_summaries) return { status: 400, body: { error: "Changing the timezone to UTC would make the existing day/week/month summaries (planned in America/Chicago) use different day boundaries. Confirm \"rebuild summaries\" to re-plan them, or keep America/Chicago." } };
+        if (b.timezone === "UTC" && !b.rebuild_summaries) return { status: 409, body: { error: "Changing the timezone to UTC would make the existing day/week/month summaries (planned in America/Chicago) use different day boundaries. Confirm \"rebuild summaries\" to re-plan them, or keep America/Chicago." } };
         return { status: 200, body: { ...settings, timezone: { ...settings.timezone, value: b.timezone }, timezone_change: { rebuilt: true, summaries_removed: 3 } } };
       }
       if (url.startsWith("/api/cloud/models")) return { status: 200, body: { provider: "featherless", cloud_enabled: false, source: "none", fetched_at: null, stale: false, total: 0, models: [] } };
@@ -74,5 +74,18 @@ describe("Settings: models, timezone, cloud catalog", () => {
     fireEvent.change(screen.getByLabelText("Manual cloud model id"), { target: { value: "org/custom-model" } });
     fireEvent.click(screen.getByText("Use this model id"));
     await waitFor(() => expect(calls.some((c) => c.body?.cloud_models?.featherless === "org/custom-model")).toBe(true));
+  });
+});
+
+describe("Settings: cloud catalog button", () => {
+  it("disables 'Load model list' while cloud AI is off and says why", async () => {
+    mockFetch((url) => {
+      if (url.startsWith("/api/cloud/models")) return { status: 200, body: { provider: "featherless", cloud_enabled: false, source: "none", fetched_at: null, stale: false, total: 0, models: [] } };
+      return { status: 200, body: settings };
+    });
+    render(<ModelSettings />);
+    const btn = (await screen.findByText("Load model list from featherless")) as HTMLButtonElement;
+    expect(btn.disabled).toBe(true);
+    expect(screen.getByTestId("catalog-disabled").textContent).toMatch(/cloud AI is off/);
   });
 });
