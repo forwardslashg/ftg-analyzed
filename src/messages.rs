@@ -123,12 +123,18 @@ pub fn by_rowids(c: &Connection, ids: &[i64]) -> Result<Vec<MessageView>> {
 #[derive(Debug, Default, serde::Deserialize)]
 pub struct PageQuery {
     /// Messages strictly older than this (ts, rowid) cursor.
+    #[serde(default, deserialize_with = "crate::db::lenient::opt_i64")]
     pub before_ts: Option<i64>,
+    #[serde(default, deserialize_with = "crate::db::lenient::opt_i64")]
     pub before_rowid: Option<i64>,
+    #[serde(default, deserialize_with = "crate::db::lenient::opt_i64")]
     pub after_ts: Option<i64>,
+    #[serde(default, deserialize_with = "crate::db::lenient::opt_i64")]
     pub after_rowid: Option<i64>,
     /// Center the page on this message rowid.
+    #[serde(default, deserialize_with = "crate::db::lenient::opt_i64")]
     pub around: Option<i64>,
+    #[serde(default, deserialize_with = "crate::db::lenient::opt_i64")]
     pub limit: Option<i64>,
 }
 

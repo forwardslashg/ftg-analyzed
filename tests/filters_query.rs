@@ -73,3 +73,23 @@ async fn bad_filter_values_get_a_friendly_json_error() {
     let v: serde_json::Value = r.json().await.unwrap();
     assert!(v["error"].as_str().unwrap().starts_with("Could not read the request body"), "{v}");
 }
+
+#[tokio::test]
+async fn bad_ids_and_limits_are_friendly_json_and_bool_is_strict() {
+    let (_d, base, _db) = spawn().await;
+    let c = reqwest::Client::new();
+    for url in ["/api/channels/500/messages?limit=abc", "/api/messages/abc", "/api/channels/500/messages?around=xyz"] {
+        let r = c.get(format!("{base}{url}")).send().await.unwrap();
+        assert_eq!(r.status(), 400, "{url}");
+        assert_eq!(r.headers()["content-type"].to_str().unwrap().split(';').next().unwrap(), "application/json", "{url}");
+        let v: serde_json::Value = r.json().await.unwrap();
+        let e = v["error"].as_str().unwrap();
+        assert!(!e.contains("invalid digit"), "{url}: {e}");
+        assert!(e.to_lowercase().contains("number"), "{url}: {e}");
+    }
+    // has_attachment accepts only true/false.
+    for (q, ok) in [("true", true), ("false", true), ("1", false), ("0", false), ("yes", false), ("no", false)] {
+        let r = c.get(format!("{base}/api/stats?has_attachment={q}")).send().await.unwrap();
+        assert_eq!(r.status() == 200, ok, "has_attachment={q}: {}", r.status());
+    }
+}
