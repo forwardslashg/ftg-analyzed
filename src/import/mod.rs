@@ -10,6 +10,7 @@
 
 pub mod csv_import;
 pub mod json;
+pub mod scan;
 pub mod writer;
 
 use anyhow::{Context, Result};
@@ -37,10 +38,12 @@ pub struct ImportOptions {
     pub crash_after: Option<u64>,
     /// Refuse files bigger than this.
     pub max_file_bytes: u64,
+    /// Largest single JSON message element kept in memory while streaming.
+    pub max_message_bytes: usize,
 }
 impl Default for ImportOptions {
     fn default() -> Self {
-        Self { batch_size: 2000, force: false, crash_after: None, max_file_bytes: 8 << 30 }
+        Self { batch_size: 2000, force: false, crash_after: None, max_file_bytes: 8 << 30, max_message_bytes: 8 << 20 }
     }
 }
 
@@ -202,7 +205,7 @@ pub fn import_file_rooted(db: &Db, path: &Path, root: Option<&Path>, opts: &Impo
     let n = if is_csv {
         csv_import::import_csv(&abs, &mut w, progress)?
     } else {
-        json::import_json(&abs, &mut w, progress)?
+        json::import_json(&abs, &mut w, progress, &json::JsonOptions { max_message_bytes: opts.max_message_bytes })?
     };
     let channel = w.channel_id.clone();
     w.finish()?;

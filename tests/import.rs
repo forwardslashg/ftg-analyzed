@@ -134,3 +134,33 @@ fn large_file_streams_with_flat_memory() {
     // A whole-file parse into serde_json::Value would need several times the file size.
     assert!(grew_mb < mb, "peak RSS grew {grew_mb} MB for a {mb} MB file; importer is not streaming");
 }
+
+fn hwm_kb() -> u64 {
+    std::fs::read_to_string("/proc/self/status").unwrap().lines().find(|l| l.starts_with("VmHWM:")).and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse().ok()).unwrap_or(0)
+}
+
+/// L5: one huge message must not be buffered whole. A 200 MB single-message
+/// export is skipped with an 8 MB per-message cap; memory stays bounded.
+#[test]
+fn single_huge_message_is_capped_while_streaming() {
+    let (d, _cfg, db) = setup();
+    let p = d.path().join("huge.json");
+    {
+        use std::io::Write;
+        let mut f = std::io::BufWriter::new(std::fs::File::create(&p).unwrap());
+        write!(f, "{{\"guild\":{{\"id\":\"1\",\"name\":\"g\"}},\"channel\":{{\"id\":\"2\",\"name\":\"c\"}},\"messages\":[").unwrap();
+        write!(f, "{{\"id\":\"1\",\"timestamp\":\"2024-01-01T00:00:00+00:00\",\"author\":{{\"id\":\"1\",\"name\":\"a\"}},\"content\":\"").unwrap();
+        let block = "x".repeat(1 << 20);
+        for _ in 0..200 {
+            f.write_all(block.as_bytes()).unwrap();
+        }
+        write!(f, "\"}},{{\"id\":\"2\",\"timestamp\":\"2024-01-01T00:01:00+00:00\",\"author\":{{\"id\":\"1\",\"name\":\"a\"}},\"content\":\"small\"}}]}}").unwrap();
+    }
+    let before = hwm_kb();
+    let r = import::import_paths(&db, &[p], &import::ImportOptions::default(), |_, _| {}).unwrap();
+    let after = hwm_kb();
+    assert_eq!(r[0].status, "imported", "{r:?}");
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM messages"), 1, "only the small message is kept");
+    let growth_mb = (after.saturating_sub(before)) / 1024;
+    assert!(growth_mb < 100, "peak RSS grew {growth_mb} MB");
+}

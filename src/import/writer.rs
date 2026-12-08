@@ -257,6 +257,12 @@ impl<'a> Writer<'a> {
         a
     }
 
+    /// Count a message that was skipped (e.g. oversized) so resume offsets
+    /// stay aligned with positions in the file.
+    pub fn skip_one(&mut self) {
+        self.index += 1;
+    }
+
     pub fn finish(mut self) -> Result<()> {
         self.commit()
     }
