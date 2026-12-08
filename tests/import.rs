@@ -164,3 +164,24 @@ fn single_huge_message_is_capped_while_streaming() {
     let growth_mb = (after.saturating_sub(before)) / 1024;
     assert!(growth_mb < 100, "peak RSS grew {growth_mb} MB");
 }
+
+/// QA: the same export imported from another path (or copied, new mtime) must
+/// not add another import_files row.
+#[test]
+fn same_content_from_another_path_is_deduped() {
+    let (d, _cfg, db) = setup();
+    let a = d.path().join("a");
+    let b = d.path().join("b");
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    std::fs::copy(fixtures().join("tiny.json"), a.join("tiny.json")).unwrap();
+    std::fs::copy(fixtures().join("tiny.json"), b.join("copy-of-tiny.json")).unwrap();
+    import_paths(&db, &[a]);
+    let r = import_paths(&db, &[b]);
+    assert_eq!(r[0].status, "duplicate", "{r:?}");
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM import_files"), 1);
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM messages"), 10);
+    // Both folders are media roots (the copy's folder may hold media files).
+    let roots = import::media_roots(&db.conn().unwrap()).unwrap();
+    assert_eq!(roots.len(), 2, "{roots:?}");
+}

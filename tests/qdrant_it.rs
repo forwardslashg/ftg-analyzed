@@ -17,6 +17,7 @@ async fn embed_resume_search_and_delete_against_real_qdrant() {
     cfg.ollama.url = format!("http://{addr}");
     cfg.qdrant.url = url;
     cfg.qdrant.api_key = std::env::var("DA_QDRANT_KEY").ok().map(Secret::new);
+    cfg.qdrant.ignore_env_api_key = true; // only DA_QDRANT_KEY counts in this test
     cfg.qdrant.collection_prefix = format!("datest{}", std::process::id());
     cfg.embedding.batch_size = 64;
     import_paths(&db, &[fixtures().join("tiny.json"), fixtures().join("set")]);

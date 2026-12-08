@@ -184,6 +184,23 @@ pub fn import_file_rooted(db: &Db, path: &Path, root: Option<&Path>, opts: &Impo
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })
         .optional()?;
+    let sha = content_sha256(&abs)?;
+    // Same content already imported (possibly from another path, or same path
+    // with a new mtime): don't import again and don't add another row.
+    if !opts.force {
+        let dup: Option<(String, i64)> = conn
+            .query_row(
+                "SELECT path, messages_done FROM import_files WHERE content_sha256=?1 AND status='done' ORDER BY path=?2 DESC LIMIT 1",
+                rusqlite::params![sha, key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((orig, done)) = dup {
+            conn.execute("INSERT OR IGNORE INTO import_roots(path, root) VALUES(?1, ?2)", rusqlite::params![orig, root.to_string_lossy()])?;
+            let status = if orig == key { "unchanged" } else { "duplicate" };
+            return Ok(FileReport { path: key, status: status.into(), messages: done as u64, ..Default::default() });
+        }
+    }
     let mut resume_from = 0u64;
     if let Some((pfp, status, done)) = &prev {
         if !opts.force && pfp == &fp {
@@ -210,6 +227,7 @@ pub fn import_file_rooted(db: &Db, path: &Path, root: Option<&Path>, opts: &Impo
     let channel = w.channel_id.clone();
     w.finish()?;
     record_root(&conn, &key, &root)?;
+    conn.execute("UPDATE import_files SET content_sha256=?2 WHERE path=?1", rusqlite::params![key, sha])?;
     conn.execute(
         "UPDATE import_files SET status='done', messages_done=?2, channel_id=?3, finished_at=?4 WHERE path=?1",
         rusqlite::params![key, n as i64, channel, now_ms()],
