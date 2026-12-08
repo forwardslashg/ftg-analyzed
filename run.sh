@@ -130,6 +130,8 @@ case "$CMD" in
       trap 'exit 143' TERM INT
     fi
     export DA_OLLAMA_URL="http://127.0.0.1:$MOCK_PORT"
+    echo "to use this mock from another terminal (e.g. ./run.sh embed), run:"
+    echo "  export DA_OLLAMA_URL=http://127.0.0.1:$MOCK_PORT"
     sleep 0.5; ensure_qdrant
     "$BIN" embed && "$BIN" serve "$@" ;;
   qdrant) ensure_qdrant; echo "qdrant up" ;;

@@ -181,7 +181,9 @@ impl<'a> Writer<'a> {
                 "INSERT INTO messages(id,channel_id,author_id,ts,ts_edited,call_ended,type,is_pinned,content,reply_to,
                    has_attachment,attachments_json,embeds_json,stickers_json,reactions_json,mentions_json,inline_emojis_json,import_path)
                  VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
-                 ON CONFLICT(id) DO UPDATE SET channel_id=excluded.channel_id, author_id=excluded.author_id, ts=excluded.ts,
+                 ON CONFLICT(id) DO UPDATE SET author_id=excluded.author_id, ts=excluded.ts,
+                   -- Round 7: an existing message id keeps its channel; a crafted
+                   -- export reusing the id cannot move it to another channel.
                    -- Beatrice: never change provenance of a message id that
                    -- already existed before this import (even a legacy NULL).
                    ts_edited=excluded.ts_edited, call_ended=excluded.call_ended, type=excluded.type, is_pinned=excluded.is_pinned,

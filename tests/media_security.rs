@@ -619,3 +619,79 @@ fn cache_cleanup_refuses_symlinked_cache_dir() {
     assert_eq!(discord_analyzer::llm::catalog::cleanup_tmp(&cfg), 0);
     assert!(target.join(".models-1-x-2.tmp").exists());
 }
+
+/// Round 7: import_path '' is treated like NULL by the legacy suffix check:
+/// in a single-import channel a legacy attachment whose url is pic.png must
+/// not serve other.png.
+#[tokio::test]
+async fn legacy_empty_import_path_suffix_check_blocks_other_file() {
+    let (d, cfg, db) = setup();
+    let root = d.path().join("exports");
+    export(&root.join("a.json"), "850", json!([{"url": "pic.png", "fileName": "pic.png"}]));
+    png(&root.join("pic.png"), b"PIC");
+    png(&root.join("other.png"), b"OTHER");
+    import_paths(&db, std::slice::from_ref(&root));
+    let base = spawn(cfg, db.clone()).await;
+    let rowid = rowid_for(&db, "850");
+    for legacy in ["", "NULL"] {
+        let sql = if legacy == "NULL" { "UPDATE messages SET import_path=NULL" } else { "UPDATE messages SET import_path=''" };
+        db.conn().unwrap().execute(sql, []).unwrap();
+        set_local_path(&db, "850", &root.join("pic.png"));
+        let r = reqwest::get(format!("{base}/api/media/{rowid}/0")).await.unwrap();
+        assert_eq!(r.status(), 200, "own file, import_path {legacy:?}");
+        set_local_path(&db, "850", &root.join("other.png"));
+        let r = reqwest::get(format!("{base}/api/media/{rowid}/0")).await.unwrap();
+        assert_eq!(r.status(), 404, "other.png with url pic.png, import_path {legacy:?}");
+    }
+}
+
+/// Round 7: a crafted export claiming channel 999 that reuses a legacy
+/// message id must not move that message to channel 999, and its media stays 404.
+#[tokio::test]
+async fn crafted_export_cannot_move_existing_message_to_another_channel() {
+    let (d, cfg, db) = setup();
+    let jan = d.path().join("jan-export");
+    let evil = d.path().join("evil");
+    let doc = |path: &Path, channel: &str, att: serde_json::Value| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, json!({"guild": {"id": "70", "name": "G"}, "channel": {"id": channel, "name": "c"}, "messages": [
+            {"id": "j1", "timestamp": "2024-01-01T00:00:00+00:00", "author": {"id": "1", "name": "ann"}, "content": "pic", "attachments": att}]}).to_string()).unwrap();
+    };
+    doc(&jan.join("a.json"), "820", json!([{"url": "pic.png", "fileName": "pic.png"}]));
+    png(&jan.join("pic.png"), b"JAN");
+    import_paths(&db, std::slice::from_ref(&jan));
+    db.conn().unwrap().execute("UPDATE messages SET import_path=NULL", []).unwrap();
+    doc(&evil.join("b.json"), "999", json!([{"url": "secret.png", "fileName": "secret.png"}]));
+    png(&evil.join("secret.png"), b"SECRET");
+    let r = import_paths(&db, std::slice::from_ref(&evil));
+    assert_eq!(r[0].status, "imported", "{r:?}");
+    let c = db.conn().unwrap();
+    let (rowid, ch, ip): (i64, String, Option<String>) = c
+        .query_row("SELECT rowid, channel_id, import_path FROM messages WHERE id='j1'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap();
+    assert_eq!(ch, "820", "existing message keeps its channel");
+    assert_eq!(ip, None, "legacy provenance stays NULL");
+    drop(c);
+    let base = spawn(cfg, db.clone()).await;
+    let r = reqwest::get(format!("{base}/api/media/{rowid}/0")).await.unwrap();
+    assert_eq!(r.status(), 404, "crafted attachment must not be served");
+}
+
+#[test]
+fn import_prunes_orphan_authors() {
+    let (d, _cfg, db) = setup();
+    let jan = d.path().join("jan-export");
+    let other = d.path().join("other");
+    let doc = |path: &Path, author: &str| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, json!({"guild": {"id": "70", "name": "G"}, "channel": {"id": "820", "name": "c"}, "messages": [
+            {"id": "j1", "timestamp": "2024-01-01T00:00:00+00:00", "author": {"id": author, "name": author}, "content": "x"}]}).to_string()).unwrap();
+    };
+    doc(&jan.join("a.json"), "ann");
+    doc(&other.join("b.json"), "bob");
+    import_paths(&db, std::slice::from_ref(&jan));
+    import_paths(&db, std::slice::from_ref(&other));
+    let ids: Vec<String> = db.conn().unwrap().prepare("SELECT id FROM authors ORDER BY id").unwrap()
+        .query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+    assert_eq!(ids, vec!["bob".to_string()], "ann no longer authors any message");
+}

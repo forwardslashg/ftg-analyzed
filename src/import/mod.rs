@@ -136,6 +136,11 @@ pub fn import_paths(db: &Db, paths: &[PathBuf], opts: &ImportOptions, mut progre
             }
         }
     }
+    // Round 7: drop author rows no message references any more (e.g. left
+    // behind when a re-used message id changed author).
+    if let Ok(c) = db.conn() {
+        let _ = c.execute("DELETE FROM authors WHERE id NOT IN (SELECT DISTINCT author_id FROM messages)", []);
+    }
     Ok(reports)
 }
 

@@ -759,7 +759,7 @@ async fn media(State(s): State<AppState>, Path((rowid, idx)): Path<(i64, usize)>
         // export-supplied localPath, so also require that the stored path is
         // the attachment's own relative url resolved somewhere (the url must
         // be a safe relative path, and localPath must end with it).
-        if import_path.is_none() {
+        if import_path.as_deref().map(|p| p.is_empty()).unwrap_or(true) {
             let raw_url = a.get("url").and_then(|u| u.as_str()).unwrap_or("").replace("%20", " ");
             let rel = std::path::Path::new(&raw_url);
             let safe = !raw_url.is_empty()
