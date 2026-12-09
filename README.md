@@ -4,8 +4,8 @@ A local analyzer for your own DiscordChatExporter (DCE) exports. You get a Disco
 
 - **Browse** chats.
 - **Hybrid search:** keyword plus semantic search, merged with RRF.
-- **Ask** questions about your chats, with answers that cite the messages they used.
-- **Daily, weekly and monthly summaries**, written as Markdown files.
+- **Ask** questions about your chats, with answers that cite the messages they used. **Fast** answers from one search and streams; **Smart** plans, runs several tool steps (searches, summaries, stats, context) on `qwen3.5:9b` and shows its thinking.
+- **Daily, weekly and monthly summaries** with topics, key events, who said what and quotes, each citing the message it came from; also written as Markdown files.
 - **Stats:** activity, heatmaps, authors, words, emojis, reply and response times, and AI-written narratives.
 
 Everything runs on your machine by default: Rust (axum) + SQLite FTS5 + Qdrant (native binary) + Ollama on your GPU.
@@ -110,7 +110,10 @@ If it shows a CPU/GPU split, the model doesn't fit in VRAM:
 | `serve` (default) | starts Qdrant if it isn't running, checks Ollama, serves the UI and API on 127.0.0.1:8484; the summarizer worker runs in the background |
 | `import <paths..> [--force]` | imports `.json` / `.csv` DCE files or folders (recursive) |
 | `embed [--rebuild] [--retry-skipped]` | chunks new messages and embeds them into Qdrant (resumable; append-only; see "Embedding limits and resume" below). Plain `./run.sh embed` talks to the real Ollama on :11434; when testing against `mock-serve`, set `DA_OLLAMA_URL=http://127.0.0.1:11435` (mock-serve prints the exact line) |
-| `summarize [--pause\|--resume\|--plan-only\|--rebuild-tz]` | runs the summarizer in the foreground, toggles the persistent pause flag, or re-plans summaries for the current timezone |
+| `summarize [--pause\|--resume\|--plan-only\|--rebuild-tz]` | runs the summarizer in the foreground, toggles the persistent pause flag, or re-plans summaries for the current timezone. Ctrl-C cancels the requests in flight; finished pieces are cached, so the next run continues |
+| `summarize --cancel` | stops the model requests in flight now (also inside a running `serve`) and pauses; `--resume` continues |
+| `summarize --all` / `--queue` / `--prioritize <id,id>` | queues every chat (most recent first), prints the queue with progress and ETA, or moves chats to the front. Same as the queue in the Summaries tab |
+| `summarize --upgrade` | re-queues summaries written before the structured format (nothing is redone unless you run this or press the button in the Summaries tab) |
 | `status` | counts, embedding progress, summary job states |
 | `delete-chat <channel_id>` | removes a chat everywhere: Qdrant (both collections), SQLite, FTS, chunks, summaries and their files, jobs, import records and the cloud opt-in; then VACUUMs |
 | `bench-embed [--sample 5000]` | measures embedding throughput and projects the time for the full run |
@@ -132,7 +135,8 @@ chunks ──batched /api/embed──▶ Ollama (embeddinggemma-2) ──▶ Qdr
 query ──▶ FTS5 BM25 ┐
        ──▶ Qdrant windows ├─ RRF (k=60) + filters ──▶ /api/search, and RAG context for /api/ask
        ──▶ Qdrant messages ┘
-summarizer worker (concurrency 1, delay, pause) ──▶ Ollama ──▶ data/summaries/<guild>/<channel>/{day,week,month}/*.md
+Ask: Fast = retrieve + stream; Smart = plan ─▶ tool steps (search/summaries/stats/context) ─▶ streamed answer, over SSE
+summarizer worker (N concurrent, queue, pause/cancel, cache) ──▶ Ollama ──▶ data/summaries/<guild>/<channel>/{day,week,month}/*.md
 axum server (127.0.0.1 only) ──▶ /api/* + React/Vite SPA (frontend/dist)
 ```
 
@@ -172,15 +176,19 @@ axum server (127.0.0.1 only) ──▶ /api/* + React/Vite SPA (frontend/dist)
   - Filters: chat, author, date range, has-attachment.
   - Degrades to keyword-only if Ollama or Qdrant is down.
 - **RAG** (`src/rag.rs`): retrieves the top windows, numbers them `[1]…[n]`, and the answer links each `[n]` back to the messages (click to jump).
-- **Summarizer** (`src/summarizer.rs`)
-  - Jobs live in SQLite (`summary_jobs`, `job_deps`).
-  - Claim is an atomic `UPDATE … RETURNING`.
-  - Settings: concurrency 1, `delay_ms` between jobs, persistent pause/resume. It yields while embedding is running.
-  - Days are map-reduced when they're too big. Weeks roll up days; months roll up weeks.
+- **Summarizer** (`src/summarizer.rs`, prompt version `sum-v2.1`)
+  - Jobs live in SQLite (`summary_jobs`, `job_deps`); the summarize-all order lives in `summary_queue`.
+  - Claim is an atomic `UPDATE … RETURNING`, in queue order, skipping held chats.
+  - **Hierarchical map-reduce with structured JSON.** A day is split into conversation sessions (a quiet gap of `session_gap_secs`), small sessions are batched up to `batch_min_chars`, and no piece is over `max_input_chars`. Pieces are summarized concurrently (map), then merged (reduce). Weeks roll up days; months roll up weeks. The model answers in a JSON schema (`overview`, `topics`, `events`, `people`, `quotes`, `tone`); every event and quote cites a message id (`m123`), invented ids are dropped, and the UI turns them into links that jump to the message.
+  - **Fewer calls:** days with ≤ 3 messages and < 40 characters are summarized without the model; a week or month with a single active child reuses that child's summary.
+  - **Cache:** every model call is cached by sha256(prompt version, model, prompt) in `summary_cache`, so a cancelled, crashed or repeated run never pays twice for the same piece.
+  - **Concurrency:** one semaphore of `concurrency` slots shared by all jobs and pieces (match it to `OLLAMA_NUM_PARALLEL`). `delay_ms` is now 0 by default.
+  - **Pause / resume / cancel** from the UI or the CLI. Cancel aborts the requests in flight; their jobs go back to pending without using up an attempt. It yields while embedding runs and while a Smart answer is running.
+  - **ETA** from the measured average job time (`summary_jobs.duration_ms`) and the concurrency.
   - Each job stores an input signature, so new messages re-queue only that day plus its week and month.
   - Jobs left `running` after a crash are re-queued on startup. Failures retry up to `max_attempts`.
   - `.md` files are written atomically (temp file + rename).
-  - **Always local.**
+  - **Local by default.** It uses a cloud provider only when `[summarizer] use_cloud = true`, `[cloud] enabled = true` and the chat is opted in.
 - **Stats** (`src/stats.rs`)
   - activity per day, week or month
   - hour × weekday heatmap (local timezone)
@@ -190,9 +198,43 @@ axum server (127.0.0.1 only) ──▶ /api/* + React/Vite SPA (frontend/dist)
   - response times between different authors
   - per-chat and per-person views via filters
   - "Narrative" sends **only the aggregate numbers** to the LLM, never message text
-- **Frontend** (`frontend/`): React 19 + Vite + TS. Tabs: Chat, Search, Ask, Summaries, Stats, Settings.
+- **Ask** (`src/agent.rs`, `POST /api/ask/stream`, server-sent events)
+  - **Fast:** one hybrid retrieval, then the answer streams token by token (`qwen3.5:4b`, no thinking).
+  - **Smart:** an agent loop. The model returns one JSON step at a time (`thought`, `action`, `args`) and gets the tool result back: `search` (it rewrites the query and can filter by chat, author or dates), `summaries`, `stats`, `context` (messages around one), then `answer`. At most `smart_max_steps` steps; when the budget runs out it answers with what it has. Sources are numbered across all steps, and the final answer cites them `[n]`.
+  - Events: `meta`, `plan`, `step`, `thinking`, `token`, `sources`, `warning`, `done`, `error`.
+  - **Stop** (`POST /api/ask/cancel/{run}`, or closing the stream) cancels the loop and aborts the Ollama request.
+  - Conversations are kept in SQLite (`conversations`, `conv_messages`) with rename, delete, regenerate and thumbs feedback.
+  - Cloud only through `privacy::gate`: cloud enabled, the chat opted in, and confirmed for the request.
+- **Frontend** (`frontend/`): React 19 + Vite + TS, lucide icons. Tabs: Chat, Search, Ask, Summaries, Stats, Settings.
+  - Navigation: quick switcher (Ctrl/Cmd-K), jump to a date, jump to any cited message (it loads the page around it if it isn't loaded, scrolls and highlights it), Alt+↑/↓ between chats.
+  - Search operators `from:` `in:` `has:attachment` `after:` `before:` `on:` `during:` become removable filter chips.
+  - Press `?` for all keyboard shortcuts.
   - Markdown is rendered to React nodes; there is no `innerHTML`.
   - Links are http(s) only and use `rel=noreferrer`.
+
+## Using the UI
+
+**Keyboard shortcuts** (press `?` in the app for this list):
+
+| keys | what |
+|---|---|
+| Ctrl-K (Cmd-K on a Mac) | quick switcher: type part of a chat, DM or view name, Enter opens it |
+| `/` | go to Search and focus the box |
+| Alt+↑ / Alt+↓ | previous or next chat |
+| Enter / Shift+Enter | send a question / new line (Ask) |
+| Esc | stop the answer that is streaming, or close a dialog |
+| `?` | show the shortcuts |
+
+**Common flows in fewer clicks:**
+- Every citation (Ask chips and `[n]`, summary `m123` links, search results) opens the chat at that message, loads it if needed, and highlights it.
+- The calendar button next to the chat name jumps to a date; "Jump to present" returns.
+- In Search, type `from:alice in:#general has:attachment during:2024-03 pizza`; the operators turn into chips you can remove with one click.
+- In Summaries, "Summarize all" queues every chat; reorder with the arrows, hold a chat, pause, resume or cancel, and see the ETA.
+- On the Ask tab the sidebar becomes your question history (rename, delete). The composer has the Fast/Smart switch and a filter button to limit a question to a chat, author or dates.
+
+## Design
+
+The UI was redesigned in round 9 with **unslop by Damir Sokolovsky (@heydamir), CC BY 4.0**, a guide for removing the generic machine-made look: one graphite ramp, one muted accent (`#9b94e8`), 8% hairlines, three radii (4/8/12), one easing curve, lucide icons at 16 px with 1.5 stroke, sentence case, tabular numbers, keycaps for shortcuts, no emoji or exclamation marks in the interface. It still looks and behaves like Discord (servers, channels, members, message grouping). The tokens and the reasoning are at the top of `frontend/src/styles.css`.
 
 ## Privacy: what leaves your machine, and when
 
@@ -209,7 +251,7 @@ axum server (127.0.0.1 only) ──▶ /api/* + React/Vite SPA (frontend/dist)
   3. the chat is opted in (Settings → per-chat toggle, stored in SQLite)
   4. the request carries `confirm_cloud: true`. The UI shows a red "leaves your machine" confirmation every time, and replies carry a Local/Cloud badge.
 
-  Retrieval for a cloud request is restricted to opted-in chats, so a non-opted chat can never be mixed in. Summaries never use cloud. Tests assert zero outbound calls with the default config.
+  Retrieval for a cloud request is restricted to opted-in chats, so a non-opted chat can never be mixed in. Smart mode's tools are restricted the same way. Summaries use cloud only with `[summarizer] use_cloud = true`, and only for opted-in chats. Tests assert zero outbound calls with the default config.
 - **Keys**
   - Keys come from env vars (`FEATHERLESS_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `XAI_API_KEY`, `OPENROUTER_API_KEY`, `QDRANT_API_KEY`) or from git-ignored `config.local.toml`, which must be `chmod 600`. Keys in `config.toml` are rejected.
   - Keys are held in a zeroize-on-drop `Secret` type whose Debug/Display print `[REDACTED]`.
@@ -244,19 +286,59 @@ Fixed after the security review of commit `98439cf`. Each item has a regression 
 
 Copy `config.example.toml` → `config.toml` (setup.sh does this). Secrets go in `config.local.toml`; see `config.local.example.toml`.
 
-Env overrides: `DA_OLLAMA_URL`, `DA_QDRANT_URL`, `DA_DATA_DIR`, `DA_BIND`, `DA_EMBED_MAX_CHARS` (default 4000), `DA_EMBED_CONTEXT_TOKENS` (default 2048); see "Embedding limits and resume".
+Env overrides: `DA_OLLAMA_URL`, `DA_QDRANT_URL`, `DA_DATA_DIR`, `DA_BIND`, `DA_EMBED_MAX_CHARS` (default 4000), `DA_EMBED_CONTEXT_TOKENS` (default 2048), `DA_SMART_MODEL`, `DA_SMART_NUM_CTX`, `DA_SUMMARIZER_CONCURRENCY`; see "Embedding limits and resume".
+
+**Upgrading an existing `config.toml`:** it is not overwritten by `git pull`. Older copies have `concurrency = 1` and `delay_ms = 3000` under `[summarizer]`, which override the new defaults and keep the summarizer slow. Change them to `concurrency = 2` and `delay_ms = 0` (or delete both lines), lower `max_input_chars` to `12000`, and copy the new `[ask]` section from `config.example.toml` if you want to change the Smart settings. Database migrations run automatically on start.
 
 **Model defaults** (decided by Slash, Dec 2026; switchable in Settings):
 
 | role | default | alternate |
 |---|---|---|
-| chat / RAG / summaries | `qwen3.5:4b` (Q4_K_M), `think=false`, `num_ctx=16384` | `qwen3.5:9b` (tighter on 8 GB) |
+| chat / RAG / summaries / Ask Fast | `qwen3.5:4b` (Q4_K_M), `think=false`, `num_ctx=16384` | `qwen3.5:9b` (tighter on 8 GB) |
+| Ask Smart | `qwen3.5:9b` (Q4_K_M), thinking on, `num_ctx=8192` | `qwen3.5:4b` (`smart_model`), or a cloud model for opted-in chats |
 | embeddings | `embeddinggemma-2:270m` (Q8_0), 768 dims (Matryoshka → 512 possible), doc/query prefixes | `qwen3-embedding:0.6b` |
 
 - Ollama needs to be ≥ 0.40.4 for embeddinggemma-2.
 - `setup.sh` writes the systemd override:
-  `OLLAMA_HOST=127.0.0.1:11434 OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE=q8_0 OLLAMA_CONTEXT_LENGTH=16384 OLLAMA_NUM_PARALLEL=1 OLLAMA_MAX_LOADED_MODELS=2`
+  `OLLAMA_HOST=127.0.0.1:11434 OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE=q8_0 OLLAMA_CONTEXT_LENGTH=16384 OLLAMA_NUM_PARALLEL=2 OLLAMA_MAX_LOADED_MODELS=2`
+  (`OLLAMA_NUM_PARALLEL` was 1 before round 9; re-run `./setup.sh` or edit it by hand, see below.)
 - Changing the embed model or dims creates a *new* pair of collections, named by model and dims, so the old index isn't corrupted. Then run `./run.sh embed`.
+
+### Recommended Ollama environment (8 GB GPU)
+
+```bash
+sudo systemctl edit ollama     # then, under [Service]:
+#   Environment="OLLAMA_FLASH_ATTENTION=1"
+#   Environment="OLLAMA_KV_CACHE_TYPE=q8_0"
+#   Environment="OLLAMA_CONTEXT_LENGTH=16384"
+#   Environment="OLLAMA_NUM_PARALLEL=2"
+#   Environment="OLLAMA_MAX_LOADED_MODELS=2"
+sudo systemctl restart ollama
+ollama pull qwen3.5:9b         # for Smart mode (about 6.5 GB download, estimate)
+```
+
+`./setup.sh` writes exactly this override and pulls the models listed by `discord-analyzer models` (which now includes the Smart model).
+
+### VRAM math (estimates)
+
+| | weights (Q4_K_M) | KV cache (q8_0) | total |
+|---|---|---|---|
+| `qwen3.5:4b`, 2 slots × 16k context | ≈ 3.4 GB | ≈ 1 GB | ≈ 4.5 GB |
+| `qwen3.5:9b`, 1 request × 8k context | ≈ 5.6 GB + 0.9 GB vision projector | ≈ 32 KB/token → ≈ 0.26 GB | ≈ 7.2 GB incl. ~0.4 GB compute buffers |
+| `embeddinggemma-2:270m` | ≈ 0.3 GB | small | ≈ 0.4 GB |
+
+So the 4b with two parallel slots (summarizer `concurrency = 2`) fits comfortably, but the 9b and the 4b do not fit in 8 GB together. That is why, by default, Smart mode first unloads the 4b (`keep_alive: 0`) and the summarizer yields until the Smart answer is done (`unload_chat_model_for_smart`, `pause_summarizer_for_smart`). The next Fast question or summary loads the 4b again (a few seconds). Only qwen3.5's attention layers keep a KV cache, which is why the per-token figure is small; these numbers are estimates, not measurements on your card. If `ollama ps` shows a CPU/GPU split during Smart answers, set `smart_num_ctx = 4096`, or `smart_model = "qwen3.5:4b"`.
+
+### Fast vs Smart
+
+| | Fast | Smart |
+|---|---|---|
+| model | `qwen3.5:4b`, no thinking | `qwen3.5:9b`, thinking on |
+| retrieval | one hybrid search (top 10) | up to 8 steps: rewritten searches with filters, summaries, stats, context around a message |
+| first token | about 1–2 s on an 8 GB card [estimate] | after the plan and tool steps, typically 20–60 s [estimate] |
+| good for | "what did X say about Y", finding a message | "how did the plan change over the month", "who argued about what", counts plus examples |
+
+Smart is better when the answer needs several searches or numbers (it can ask for stats and summaries and look at the context around a hit); Fast is better when one search finds it. Both cite messages the same way. The latency numbers above are estimates from the mock latency model and typical 8 GB throughput, not measurements on real models.
 
 **Throughput:** for ~694k messages, Beatrice's estimate is **1–3 h [estimate]** on an 8 GB GPU. Measure yours with `./run.sh bench-embed`. It embeds a 5k sample and prints texts/s and the projected total. `[embed] batch_size` is 128; values from 64 to 256 are reasonable. Embedding commits progress per batch, so Ctrl-C and resume are safe.
 
@@ -274,6 +356,7 @@ Env overrides: `DA_OLLAMA_URL`, `DA_QDRANT_URL`, `DA_DATA_DIR`, `DA_BIND`, `DA_E
 cargo test                                   # Rust: importer, search, stats, summarizer, privacy, server, chunks
 DA_QDRANT_URL=http://127.0.0.1:6333 DA_QDRANT_KEY=$(cat data/secrets/qdrant.key) cargo test --test qdrant_it
 cd frontend && npm test                      # vitest
+cd frontend && npx tsc -b                    # type check
 ```
 
 - All tests use **synthetic** fixtures (`tests/fixtures`, plus the `gen-fixture` generator). The large-file test generates a ~60 MB export at test time.
@@ -288,7 +371,7 @@ scripts/gen-large-fixture.sh 60 /tmp/da-big
 
 ## Troubleshooting
 
-- **`ollama ps` shows CPU or a split.** VRAM is full: close games or browsers using the GPU, use `qwen3.5:4b`, and keep `OLLAMA_NUM_PARALLEL=1`. Check `nvidia-smi` and the driver version.
+- **`ollama ps` shows CPU or a split.** VRAM is full: close games or browsers using the GPU, use `qwen3.5:4b`, and set `OLLAMA_NUM_PARALLEL=1` with `[summarizer] concurrency = 1`. For Smart mode, see "VRAM math". Check `nvidia-smi` and the driver version.
 - **"Ollama is not answering".** Run `sudo systemctl status ollama` and `journalctl -u ollama -e`. Check that `curl 127.0.0.1:11434/api/version` answers.
 - **Model not found.** Run `ollama pull $(./target/release/discord-analyzer models)`, or update Ollama if it's older than 0.40.4.
 - **Qdrant 401.** The key in `data/secrets/qdrant.key` must match the one the running Qdrant was started with. Run `./run.sh stop && ./run.sh qdrant`.
@@ -312,7 +395,9 @@ scripts/gen-large-fixture.sh 60 /tmp/da-big
 - all the stats plus AI narratives
 - the privacy gate, key redaction and security middleware
 - delete-chat
-- the Discord-style UI
+- the Discord-style UI (redesigned in round 9, see "Design")
+- Ask Fast and Smart with streaming, Stop and history
+- structured summaries with citations, the summarize-all queue, and the summarizer cache
 - setup.sh / run.sh
 - mock Ollama
 
@@ -326,6 +411,6 @@ scripts/gen-large-fixture.sh 60 /tmp/da-big
 - No `ammonia`: the React renderer escapes everything and has tests.
 - No zip import yet: unzip first.
 - CSV date parsing for older DCE date formats is best-effort.
-- Summaries are not embedded into Qdrant yet. RAG cites messages only.
+- Summaries are not embedded into Qdrant yet. Fast mode cites messages only; Smart mode can read summaries through its `summaries` tool.
 - In append mode, windows don't overlap across the boundary between embed runs. `--rebuild` fixes that.
 - The cloud providers' request code is tested against mocks only; it hasn't been exercised against the real APIs.

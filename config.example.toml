@@ -47,12 +47,29 @@ batch_delay_ms = 0        # raise to leave the GPU breathing room
 
 [summarizer]
 autostart = true          # run inside `serve`
-concurrency = 1
-delay_ms = 3000           # pause between jobs
-max_input_chars = 20000   # bigger days are map-reduced
+# Two jobs at once matches OLLAMA_NUM_PARALLEL=2 (see README, "VRAM math").
+concurrency = 2
+delay_ms = 0              # pause between jobs; raise to leave the GPU breathing room
+max_input_chars = 12000   # bigger pieces are split (map) and merged (reduce)
+session_gap_secs = 1800   # a quiet gap this long starts a new conversation session
+batch_min_chars = 1500    # small sessions are batched into one call up to this size
+trivial_max_messages = 3  # days this small are summarized without the model
+trivial_max_chars = 40
+max_output_tokens = 900
 max_attempts = 3
 yield_to_embedding = true # pause while embeddings run
+use_cloud = false         # also needs cloud.enabled and the chat's cloud opt-in
 # model = "qwen3.5:9b"    # default: ollama.chat_model
+
+[ask]
+# Smart mode: a plan-and-tools agent loop on a bigger local model.
+smart_model = "qwen3.5:9b"        # `ollama pull qwen3.5:9b`; fallback "qwen3.5:4b"
+smart_num_ctx = 8192              # 4096 if Ollama spills to CPU on 8 GB
+smart_think = true
+smart_max_steps = 8
+unload_chat_model_for_smart = true   # free the 4b first: both don't fit in 8 GB
+pause_summarizer_for_smart = true
+fast_k = 10                       # sources for Fast mode
 
 [media]
 load_remote = false       # true = load avatars/attachments from Discord's CDN (they see your IP)
