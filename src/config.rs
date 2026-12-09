@@ -482,3 +482,19 @@ pub fn is_loopback_url(url: &str) -> bool {
         None => false,
     }
 }
+
+/// Existing installs keep the `config.toml` that an older setup.sh copied,
+/// with the old summarizer defaults (`concurrency = 1`, `delay_ms = 3000`),
+/// which override the new ones and keep the summarizer slow. Warn, and never
+/// rewrite the user's file.
+pub fn old_summarizer_defaults_warning(cfg: &Config) -> Option<String> {
+    let s = &cfg.summarizer;
+    if s.concurrency <= 1 && s.delay_ms >= 3000 {
+        Some(format!(
+            "note: [summarizer] uses the old defaults (concurrency = {}, delay_ms = {}). For faster summaries set concurrency = 2 and delay_ms = 0 in config.toml (see config.example.toml); this file is not changed automatically.",
+            s.concurrency, s.delay_ms
+        ))
+    } else {
+        None
+    }
+}

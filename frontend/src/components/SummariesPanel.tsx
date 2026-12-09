@@ -1,15 +1,39 @@
 import { useEffect, useState } from "react";
 import { ArrowUp, ChevronsUp, CirclePause, CirclePlay, ListOrdered, Pause, Play, RefreshCw, Square } from "lucide-react";
-import { api, type QueueRow, type SumData } from "../api";
+import { api, fmtDayHeader, fmtDiscord, type QueueRow, type SumData } from "../api";
 import { Markdown } from "../markdown";
 
 const I = { size: 16, strokeWidth: 1.5 } as const;
 
 export const fmtEta = (s?: number | null) => (s == null ? "" : s < 90 ? `${Math.max(1, Math.round(s))}s` : s < 5400 ? `${Math.round(s / 60)} min` : `${(s / 3600).toFixed(1)} h`);
 
+const refCache = new Map<number, Promise<{ author: string; ts: number; content: string } | null>>();
+function lookupRef(m: number) {
+  let p = refCache.get(m);
+  if (!p) {
+    p = api.context(m).then((r) => {
+      const x = r.messages.find((y) => y.rowid === m);
+      return x ? { author: x.author.nickname || x.author.name, ts: x.ts, content: x.content } : null;
+    }).catch(() => { refCache.delete(m); return null; });
+    refCache.set(m, p);
+  }
+  return p;
+}
+
+/** Citation chip: author and time of the cited message (raw id only until loaded). */
+function MsgRef({ m, onJump }: { m: number; onJump?: (rowid: number) => void }) {
+  const [info, setInfo] = useState<{ author: string; ts: number; content: string } | null>(null);
+  useEffect(() => { let live = true; lookupRef(m).then((x) => { if (live) setInfo(x); }); return () => { live = false; }; }, [m]);
+  const snippet = info?.content ? (info.content.length > 60 ? info.content.slice(0, 59) + "…" : info.content) : "";
+  const label = info ? `${info.author}, ${fmtDayHeader(info.ts)}` : "message";
+  const title = info ? `${info.author} · ${fmtDiscord(info.ts)}${snippet ? ` · “${snippet}”` : ""}` : `Message ${m}`;
+  if (!onJump) return <span className="ref" title={title}>{label}</span>;
+  return <button type="button" className="ref" title={title} onClick={() => onJump(m)}>{label}</button>;
+}
+
 /** Structured summary: overview, topics, key events, who said what, quotes (with jumps to the message), tone. */
 export function SummaryView({ data, title, meta, onJump }: { data: SumData; title: string; meta?: string; onJump?: (rowid: number) => void }) {
-  const Ref = ({ m }: { m?: number | null }) => (m && onJump ? <button type="button" className="ref" title="Open this message" onClick={() => onJump(m)}>m{m}</button> : null);
+  const Ref = ({ m }: { m?: number | null }) => (m ? <MsgRef m={m} onJump={onJump} /> : null);
   return (
     <article className="sum-view" data-testid="summary-view">
       <h2>{title}</h2>
@@ -103,7 +127,7 @@ export function SummariesPanel({ channelId, guildId, open, onJump }: { channelId
         <div className="sum-status">
           <div className="row" style={{ marginTop: 0 }}>
             <b className="grow">Summarizer</b>
-            <span className={`status small`}><span className={`sdot ${paused ? "" : running ? "busy" : "on"}`} />{paused ? "Paused" : running ? "Working" : "Idle"}</span>
+            <span className={`status small`}><span className={`sdot ${paused ? "" : running ? "busy" : "on"}`} />{paused ? (status?.cancelled ? "Cancelled" : "Paused") : running ? "Working" : "Idle"}</span>
             <span className={status?.local_only === false ? "badge badge-cloud" : "badge badge-local"}>{status?.local_only === false ? "Cloud for opted-in chats" : "Local only"}</span>
           </div>
           <div className="progress"><div style={{ width: `${all ? (100 * done) / all : 0}%` }} /></div>
@@ -112,8 +136,8 @@ export function SummariesPanel({ channelId, guildId, open, onJump }: { channelId
           {status?.status?.in_flight?.length > 0 && <div className="faint small">Working on {status.status.in_flight.length} {status.status.in_flight.length === 1 ? "period" : "periods"}</div>}
           {status?.status?.last_error && <div className="warn small">Last error: {status.status.last_error}</div>}
           <div className="row wrap">
-            {paused ? <button type="button" onClick={() => act(api.sumResume())}><Play {...I} />Resume</button> : <button type="button" onClick={() => act(api.sumPause())}><Pause {...I} />Pause</button>}
-            <button type="button" title="Stop the requests in flight now and pause" onClick={() => act(api.sumCancel(), "Stopped. Finished pieces are kept; resume to continue.")}><Square {...I} />Cancel</button>
+            {paused ? <button type="button" onClick={() => act(api.sumResume())}><Play {...I} />Resume</button> : <button type="button" disabled={!running} onClick={() => act(api.sumPause())}><Pause {...I} />Pause</button>}
+            <button type="button" disabled={!running} title="Stop the requests in flight now and pause" onClick={() => act(api.sumCancel(), "Stopped. Finished pieces are kept; resume to continue.")}><Square {...I} />Cancel</button>
             <button type="button" title="Queue every chat, most recent first" onClick={() => act(api.sumQueueAll(), "Every chat is queued")}><ListOrdered {...I} />Summarize all</button>
             <button type="button" className="icon-btn" title="Refresh" aria-label="Refresh" onClick={() => act(api.sumPlan())}><RefreshCw {...I} /></button>
           </div>

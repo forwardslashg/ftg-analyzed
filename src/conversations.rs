@@ -31,6 +31,8 @@ pub struct ConvMessage {
     pub stopped: bool,
     pub elapsed_ms: Option<i64>,
     pub created_at: i64,
+    /// Notices shown with this answer (e.g. earlier turns left out).
+    pub warnings: Vec<String>,
 }
 
 pub fn title_from(q: &str) -> String {
@@ -67,7 +69,7 @@ pub fn list(c: &Connection) -> Result<Vec<Conversation>> {
 
 pub fn messages(c: &Connection, id: i64) -> Result<Vec<ConvMessage>> {
     let mut st = c.prepare(
-        "SELECT id, role, content, mode, provider, sources_json, steps_json, thinking, feedback, stopped, elapsed_ms, created_at
+        "SELECT id, role, content, mode, provider, sources_json, steps_json, thinking, feedback, stopped, elapsed_ms, created_at, warnings_json
          FROM conv_messages WHERE conversation_id=?1 ORDER BY id",
     )?;
     let js = |s: Option<String>| s.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Array(vec![]));
@@ -86,6 +88,7 @@ pub fn messages(c: &Connection, id: i64) -> Result<Vec<ConvMessage>> {
                 stopped: r.get::<_, i64>(9)? != 0,
                 elapsed_ms: r.get(10)?,
                 created_at: r.get(11)?,
+                warnings: r.get::<_, Option<String>>(12)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
             })
         })?
         .collect::<Result<_, _>>()?;
@@ -197,11 +200,11 @@ pub fn add_user(c: &Connection, conv: i64, content: &str, mode: &str) -> Result<
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn add_assistant(c: &Connection, conv: i64, content: &str, mode: &str, provider: &str, sources: &Value, steps: &Value, thinking: &str, stopped: bool, elapsed_ms: u64, scope: &Value) -> Result<i64> {
+pub fn add_assistant(c: &Connection, conv: i64, content: &str, mode: &str, provider: &str, sources: &Value, steps: &Value, thinking: &str, stopped: bool, elapsed_ms: u64, scope: &Value, warnings: &[String]) -> Result<i64> {
     c.execute(
-        "INSERT INTO conv_messages(conversation_id, role, content, mode, provider, sources_json, steps_json, thinking, stopped, elapsed_ms, created_at, scope_json)
-         VALUES(?1,'assistant',?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
-        params![conv, content, mode, provider, sources.to_string(), steps.to_string(), thinking, stopped as i64, elapsed_ms as i64, now_ms(), scope.to_string()],
+        "INSERT INTO conv_messages(conversation_id, role, content, mode, provider, sources_json, steps_json, thinking, stopped, elapsed_ms, created_at, scope_json, warnings_json)
+         VALUES(?1,'assistant',?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+        params![conv, content, mode, provider, sources.to_string(), steps.to_string(), thinking, stopped as i64, elapsed_ms as i64, now_ms(), scope.to_string(), serde_json::to_string(warnings).unwrap_or_else(|_| "[]".into())],
     )?;
     let id = c.last_insert_rowid();
     c.execute("UPDATE conversations SET updated_at=?2 WHERE id=?1", params![conv, now_ms()])?;

@@ -203,7 +203,7 @@ export default function App() {
         {!guilds.length && !err && <div className="empty">No chats imported yet. Run <code>./run.sh import /path/to/exports</code>, then reload.</div>}
         <div className="main-body">
         <KeepMounted show={tab === "chat"}>{cid && <MessageList channelId={cid} jump={jump && jump.rowid ? jump : null} jumpDate={jumpDate} loadRemote={loadRemote} onJump={(r) => jumpTo(r, cid)} />}</KeepMounted>
-        <KeepMounted show={tab === "search"}><SearchPanel guilds={guilds} initial={{}} loadRemote={loadRemote} onJump={jumpTo} focus={searchFocus} /></KeepMounted>
+        <KeepMounted show={tab === "search"}><SearchPanel guilds={guilds} initial={{}} loadRemote={loadRemote} onJump={jumpTo} focus={searchFocus} tz={health?.timezone?.name} /></KeepMounted>
         <KeepMounted show={tab === "analysis"}><AskPanel guilds={guilds} initial={filters} openChannel={channel ? { id: channel.id, name: channel.name, dm } : undefined} cloud={cloud} onJump={jumpTo} conversation={conv} newChat={newChat} onConversation={(id) => { setConv(id); reloadConvs(); }} onOpenSummary={(ch, level, period) => { setCid(ch); setOpenSum({ level, period, n: ++nonce.current }); setTab("summaries"); }} active={tab === "analysis"} /></KeepMounted>
         <KeepMounted show={tab === "summaries"}><SummariesPanel channelId={cid ?? undefined} guildId={gid ?? undefined} open={openSum} onJump={jumpTo} /></KeepMounted>
         <KeepMounted show={tab === "stats"}><StatsPanel key={cid} guilds={guilds} initial={filters} cloud={cloud} /></KeepMounted>

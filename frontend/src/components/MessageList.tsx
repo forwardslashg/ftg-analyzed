@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { ArrowDown, Copy, CornerDownRight, Paperclip, Pin } from "lucide-react";
+import { ArrowDown, Check, Copy, CornerDownRight, Paperclip, Pin } from "lucide-react";
 import { api, displayName, fmtDayHeader, fmtDiscord, fmtFull, fmtTime, type Message } from "../api";
 import { Markdown } from "../markdown";
 import { useMdCtx } from "../mdctx";
@@ -19,6 +19,25 @@ export function defaultAvatarColor(userId: string): string {
   }
 }
 
+/** White initials unless the background is light (e.g. Discord's yellow default), then near-black. */
+function CopyTextButton({ text }: { text: string }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <button type="button" title={copied ? "Copied" : "Copy text"} aria-label={copied ? "Copied" : "Copy text"} onClick={async () => { try { await navigator.clipboard?.writeText(text); setCopied(true); setTimeout(() => setCopied(false), 1500); } catch { /* ignore */ } }}>
+      {copied ? <Check size={16} strokeWidth={1.5} /> : <Copy size={16} strokeWidth={1.5} />}
+    </button>
+  );
+}
+
+export function readableOn(bg: string): string {
+  const m = /^#([0-9a-f]{6})$/i.exec(bg);
+  if (!m) return "#fff";
+  const n = parseInt(m[1], 16);
+  const lin = (c: number) => { const x = c / 255; return x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4; };
+  const l = 0.2126 * lin(n >> 16) + 0.7152 * lin((n >> 8) & 255) + 0.0722 * lin(n & 255);
+  return (1.05) / (l + 0.05) < 4.5 ? "#1e1f22" : "#fff";
+}
+
 export function Avatar({ name, url, color, userId, loadRemote, size = 40 }: { name: string; url?: string | null; color?: string | null; userId?: string; loadRemote: boolean; size?: number }) {
   const [broken, setBroken] = useState(false);
   // Discord's own default avatars (cdn .../embed/avatars/N.png) are just a
@@ -31,7 +50,7 @@ export function Avatar({ name, url, color, userId, loadRemote, size = 40 }: { na
   // Prefer the default-avatar index the export recorded (Discord's own choice
   // for that user); otherwise Discord's rule (user_id >> 22) % 6.
   const bg = def ? DISCORD_DEFAULT_AVATARS[Number(def[1])] : userId ? defaultAvatarColor(userId) : color && /^#[0-9a-f]{6}$/i.test(color) ? color : DISCORD_DEFAULT_AVATARS[h % 6];
-  return <div className="avatar avatar-fallback" style={{ width: size, height: size, background: bg }}>{(name[0] || "?").toUpperCase()}</div>;
+  return <div className="avatar avatar-fallback" style={{ width: size, height: size, background: bg, color: readableOn(bg) }}>{(name[0] || "?").toUpperCase()}</div>;
 }
 
 function Attachment({ a, m, idx, loadRemote }: { a: any; m: Message; idx: number; loadRemote: boolean }) {
@@ -75,7 +94,7 @@ export function MessageRow({ m, grouped, highlight, loadRemote, onJump }: { m: M
         </div>
       )}
       <div className="msg-toolbar" role="toolbar" aria-label="Message actions">
-        <button type="button" title="Copy text" aria-label="Copy text" onClick={() => navigator.clipboard?.writeText(m.content).catch(() => {})}><Copy size={16} strokeWidth={1.5} /></button>
+        <CopyTextButton text={m.content} />
         {onJump && <button type="button" title="Jump to message" aria-label="Jump to message" onClick={() => onJump(m.rowid)}><CornerDownRight size={16} strokeWidth={1.5} /></button>}
       </div>
       <div className="msg-main">

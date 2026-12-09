@@ -222,6 +222,28 @@ fn migrate(c: &Connection) -> Result<()> {
         v = 7;
         set_schema_version(c, v)?;
     }
+    // v8: leases on running summary jobs (owner pid + heartbeat), so another
+    // process (a CLI `summarize`, a refused second `serve`) only re-queues
+    // jobs whose owner is gone.
+    if v < 8 {
+        for col in ["owner_pid INTEGER", "heartbeat_ms INTEGER"] {
+            let name = col.split(' ').next().unwrap();
+            if !has_column(c, "summary_jobs", name)? {
+                c.execute_batch(&format!("ALTER TABLE summary_jobs ADD COLUMN {col};"))?;
+            }
+        }
+        v = 8;
+        set_schema_version(c, v)?;
+    }
+    // v9: notices shown with an Ask answer (e.g. earlier turns left out of a
+    // cloud answer), so they are still shown when the conversation is reopened.
+    if v < 9 {
+        if !has_column(c, "conv_messages", "warnings_json")? {
+            c.execute_batch("ALTER TABLE conv_messages ADD COLUMN warnings_json TEXT;")?;
+        }
+        v = 9;
+        set_schema_version(c, v)?;
+    }
     Ok(())
 }
 

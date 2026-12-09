@@ -189,8 +189,8 @@ describe("Navigation and search", () => {
     }} />);
     expect(screen.getByText("Key events")).toBeTruthy();
     expect(screen.getByText("Who said what")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "m6" }));
-    fireEvent.click(screen.getByRole("button", { name: "m3" }));
+    fireEvent.click(screen.getByTitle("Message 6"));
+    fireEvent.click(screen.getByTitle("Message 3"));
     expect(onJump.mock.calls).toEqual([[6], [3]]);
   });
 });

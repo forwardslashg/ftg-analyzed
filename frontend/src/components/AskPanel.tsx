@@ -24,6 +24,7 @@ export function fromMessages(ms: ConvMessage[]): Turn[] {
   return ms.map((m) => ({
     ...blank(m.role, m.content), id: m.id, mode: (m.mode as Mode) ?? "fast", provider: m.provider ?? undefined, left: m.provider?.startsWith("cloud:"),
     steps: m.steps ?? [], sources: m.sources ?? [], thinking: m.thinking ?? "", feedback: m.feedback, stopped: m.stopped, elapsed: m.elapsed_ms,
+    warnings: m.warnings ?? [],
   }));
 }
 
@@ -41,7 +42,18 @@ export function applyEvent(t: Turn, e: AskEvent): Turn {
     case "token": return { ...t, content: t.content + e.text };
     case "sources": return { ...t, sources: e.sources };
     case "warning": return { ...t, warnings: [...t.warnings, e.text] };
-    case "done": return { ...t, content: e.answer, sources: e.sources, steps: e.steps.length ? e.steps : t.steps, elapsed: e.elapsed_ms, id: e.message_id, stopped: e.stopped, streaming: false };
+    case "done": {
+      // A stopped answer can arrive empty (nothing streamed, or an older
+      // server): keep what is already on screen instead of wiping it.
+      const keep = e.stopped && !e.answer.trim();
+      return {
+        ...t,
+        content: keep ? t.content : e.answer,
+        sources: e.stopped && !e.sources.length ? t.sources : e.sources,
+        steps: e.steps.length ? e.steps : t.steps,
+        elapsed: e.elapsed_ms, id: e.message_id, stopped: e.stopped, streaming: false,
+      };
+    }
     case "error": return { ...t, error: e.message, streaming: false };
   }
 }
@@ -128,6 +140,19 @@ export function AskHistory({ items, active, onOpen, onNew, onChanged, onDeleted 
 }
 
 const PRESETS = ["What were the main topics in this chat?", "What plans or decisions were made?", "Who talks about food the most?", "Summarize the biggest disagreements"];
+
+/** Copy button with brief "Copied" feedback. */
+export function CopyButton({ text }: { text: string }) {
+  const [copied, setCopied] = useState(false);
+  const copy = async () => {
+    try { await navigator.clipboard?.writeText(text); setCopied(true); setTimeout(() => setCopied(false), 1500); } catch { /* ignore */ }
+  };
+  return (
+    <button type="button" title={copied ? "Copied" : "Copy"} aria-label={copied ? "Copied" : "Copy answer"} className={copied ? "copied" : ""} onClick={copy}>
+      {copied ? <Check {...I} /> : <Copy {...I} />}{copied && <span className="small">Copied</span>}
+    </button>
+  );
+}
 
 export function AskPanel({ guilds, initial, openChannel, cloud, onJump, onOpenSummary, conversation = null, newChat = 0, onConversation, active = true }: {
   guilds: Guild[]; initial: Filters; openChannel?: { id: string; name: string; dm: boolean }; cloud: CloudStatus | null;
@@ -273,7 +298,7 @@ export function AskPanel({ guilds, initial, openChannel, cloud, onJump, onOpenSu
               {!t.streaming && <SourceChips sources={t.sources} onCite={cite(t)} />}
               {!t.streaming && (t.content || t.stopped) && (
                 <div className="ai-actions">
-                  <button type="button" title="Copy" aria-label="Copy answer" onClick={() => navigator.clipboard?.writeText(t.content).catch(() => {})}><Copy {...I} /></button>
+                  <CopyButton text={t.content} />
                   {t === lastAi && <button type="button" title="Regenerate" aria-label="Regenerate" disabled={busy} onClick={() => send("", true)}><RotateCcw {...I} /></button>}
                   <button type="button" title="Good answer" aria-label="Good answer" aria-pressed={t.feedback === 1} className={t.feedback === 1 ? "on" : ""} disabled={!t.id} onClick={() => feedback(t, 1)}><ThumbsUp {...I} /></button>
                   <button type="button" title="Bad answer" aria-label="Bad answer" aria-pressed={t.feedback === -1} className={t.feedback === -1 ? "on" : ""} disabled={!t.id} onClick={() => feedback(t, -1)}><ThumbsDown {...I} /></button>

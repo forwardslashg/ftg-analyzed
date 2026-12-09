@@ -208,7 +208,7 @@ fn migration_v7_adds_scope_column_to_existing_v6() {
     let db = discord_analyzer::db::Db::open(&path).unwrap();
     let c = db.conn().unwrap();
     let v: String = c.query_row("SELECT value FROM meta WHERE key='schema_version'", [], |r| r.get(0)).unwrap();
-    assert_eq!(v, "7");
+    assert_eq!(v, "9");
     let cols: Vec<String> = c.prepare("PRAGMA table_info(conv_messages)").unwrap().query_map([], |r| r.get(1)).unwrap().collect::<Result<_, _>>().unwrap();
     assert!(cols.iter().any(|x| x == "scope_json"));
 }
@@ -404,4 +404,21 @@ async fn opt_out_after_a_chain_drops_the_narrow_turn_on_regenerate() {
     assert!(!bodies.is_empty());
     assert!(bodies.iter().all(|b| !b.contains(CANARY)));
     assert!(warnings(&ev).iter().any(|w| w.contains("left out")));
+}
+
+#[tokio::test]
+async fn left_out_notice_is_saved_with_the_answer() {
+    let r = rig().await;
+    let (conv, _) = ask(&r, json!({"question": "ramen", "mode": "fast"})).await;
+    let conv = conv.unwrap();
+    plant_canary(&r, conv, Some("\"all\""));
+    let (_, ev) = ask(&r, json!({"question": "and ramen again?", "mode": "fast", "provider": "cloud", "confirm_cloud": true, "conversation_id": conv, "filters": {"channel": "500"}})).await;
+    let live = warnings(&ev);
+    assert!(live.iter().any(|w| w.contains("left out")), "{live:?}");
+    // Reopen the conversation from history: the notice is still there, on the last answer.
+    let c: Value = reqwest::get(format!("{}/api/conversations/{conv}", r.base)).await.unwrap().json().await.unwrap();
+    let msgs = c["messages"].as_array().unwrap();
+    let last = msgs.iter().rev().find(|m| m["role"] == "assistant").unwrap();
+    let saved: Vec<String> = last["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_string()).collect();
+    assert!(saved.iter().any(|w| w.contains("left out")), "{c}");
 }

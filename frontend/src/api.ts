@@ -98,7 +98,7 @@ export const api = {
 export type QueueRow = { channel_id: string; channel_name: string; guild_name: string; position?: number | null; held: boolean; total: number; done: number; pending: number; running: number; errors: number; eta_secs?: number | null };
 export type Conversation = { id: number; title: string; mode?: string | null; created_at: number; updated_at: number; messages: number };
 export type Step = { n: number; action: string; label: string; args: any; thought?: string; result?: string; done: boolean };
-export type ConvMessage = { id: number; role: "user" | "assistant"; content: string; mode?: string | null; provider?: string | null; sources: Source[]; steps: Step[]; thinking?: string | null; feedback?: number | null; stopped: boolean; elapsed_ms?: number | null; created_at: number };
+export type ConvMessage = { id: number; role: "user" | "assistant"; content: string; mode?: string | null; provider?: string | null; sources: Source[]; steps: Step[]; thinking?: string | null; feedback?: number | null; stopped: boolean; elapsed_ms?: number | null; created_at: number; warnings?: string[] };
 export type SumData = {
   overview: string; topics: { title: string; detail: string }[]; events: { what: string; msg?: number | null }[];
   people: { name: string; said: string }[]; quotes: { msg: number; author: string; text: string }[]; tone: string;
@@ -196,3 +196,39 @@ export const fmtDiscord = (ts: number, now: Date = new Date()) => {
 export const fmtTime = (ts: number) => new Date(ts).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
 export const fmtFull = (ts: number) => new Date(ts).toLocaleString();
 export const dayStartMs = (iso: string) => (iso ? new Date(`${iso}T00:00:00`).getTime() : undefined);
+
+/**
+ * Midnight at the start of `iso` (YYYY-MM-DD) in the app's timezone `tz`
+ * (IANA name), as Unix ms. Without `tz`, the browser's zone (legacy).
+ * Two passes settle days that contain a DST change.
+ */
+export function dayStartInTz(iso: string, tz?: string): number | undefined {
+  if (!iso) return undefined;
+  if (!tz) return dayStartMs(iso);
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso);
+  if (!m) return undefined;
+  const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])];
+  const wall = Date.UTC(y, mo - 1, d);
+  let fmt: Intl.DateTimeFormat;
+  try {
+    fmt = new Intl.DateTimeFormat("en-US", { timeZone: tz, hourCycle: "h23", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  } catch {
+    return dayStartMs(iso);
+  }
+  const offsetAt = (t: number) => {
+    const p = Object.fromEntries(fmt.formatToParts(new Date(t)).map((x) => [x.type, x.value]));
+    return Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour % 24, +p.minute, +p.second) - t;
+  };
+  let t = wall - offsetAt(wall);
+  t = wall - offsetAt(t);
+  return t;
+}
+
+/** First day of the month after `iso` (YYYY-MM), in the app's timezone. */
+export function nextMonthStartInTz(ym: string, tz?: string): number | undefined {
+  const m = /^(\d{4})-(\d{2})$/.exec(ym);
+  if (!m) return undefined;
+  const y = Number(m[1]) + (Number(m[2]) === 12 ? 1 : 0);
+  const mo = Number(m[2]) === 12 ? 1 : Number(m[2]) + 1;
+  return dayStartInTz(`${y}-${String(mo).padStart(2, "0")}-01`, tz);
+}

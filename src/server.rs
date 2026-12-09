@@ -16,6 +16,7 @@ use tower_http::services::{ServeDir, ServeFile};
 
 use crate::config::Config;
 use crate::db::{Db, Filters};
+use rusqlite::OptionalExtension;
 use crate::embed::{run_embedding, EmbedHandle};
 use crate::llm::{ollama::Ollama, ChatMsg, LlmError};
 use crate::messages::{channel_page, PageQuery};
@@ -46,6 +47,20 @@ pub struct AppState {
     pub summ: Summarizer,
 }
 
+
+/// A requested row does not exist: HTTP 404 instead of 500.
+#[derive(Debug)]
+struct NotFound(String);
+impl std::fmt::Display for NotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for NotFound {}
+fn not_found(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<NotFound>().is_some() || matches!(e.downcast_ref::<rusqlite::Error>(), Some(rusqlite::Error::QueryReturnedNoRows))
+}
+
 pub struct ApiError {
     status: StatusCode,
     msg: String,
@@ -71,11 +86,17 @@ impl IntoResponse for ApiError {
 }
 impl From<anyhow::Error> for ApiError {
     fn from(e: anyhow::Error) -> Self {
+        if not_found(&e) {
+            return ApiError::new(StatusCode::NOT_FOUND, format!("{e:#}"));
+        }
         ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))
     }
 }
 impl From<rusqlite::Error> for ApiError {
     fn from(e: rusqlite::Error) -> Self {
+        if matches!(e, rusqlite::Error::QueryReturnedNoRows) {
+            return ApiError::new(StatusCode::NOT_FOUND, "Not found.");
+        }
         ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
     }
 }
@@ -382,7 +403,8 @@ async fn message_ctx(State(s): State<AppState>, Path(rowid): Path<i64>) -> R<Val
     Ok(Json(
         blocking(move || {
             let c = db.conn()?;
-            let ch: String = c.query_row("SELECT channel_id FROM messages WHERE rowid=?1", [rowid], |r| r.get(0))?;
+            let ch: Option<String> = c.query_row("SELECT channel_id FROM messages WHERE rowid=?1", [rowid], |r| r.get(0)).optional()?;
+            let Some(ch) = ch else { return Err(NotFound(format!("No message with id {rowid}.")).into()) };
             Ok(json!({"channel_id": ch, "messages": channel_page(&c, &ch, &PageQuery { around: Some(rowid), limit: Some(100), ..Default::default() })?}))
         })
         .await?,
@@ -515,23 +537,32 @@ async fn ask_stream(State(s): State<AppState>, Js(req): Js<crate::agent::StreamR
     }
     let db = s.db.clone();
     let (q2, cid, regen, mode2) = (req.question.clone(), req.conversation_id, req.regenerate, mode.clone());
-    let (conv_id, question, history) = blocking(move || {
+    let (conv_id, question, history, user_msg_id) = blocking(move || {
         let c = db.conn()?;
+        let mut user_msg_id: Option<i64> = None;
         let id = match cid {
             Some(id) if conv::exists(&c, id)? => id,
-            Some(_) => anyhow::bail!("conversation not found"),
+            Some(_) => return Err(NotFound("conversation not found".into()).into()),
             None => conv::create(&c, &conv::title_from(&q2), &mode2)?,
         };
         let question = if regen {
             conv::pop_last_answer(&c, id)?.ok_or_else(|| anyhow::anyhow!("nothing to regenerate"))?
         } else {
-            conv::add_user(&c, id, &q2, &mode2)?;
+            // Retry of a question whose answer failed (the last message is
+            // that unanswered question): reuse it instead of saving it twice.
+            let last: Option<(i64, String, String)> = c
+                .query_row("SELECT id, role, content FROM conv_messages WHERE conversation_id=?1 ORDER BY id DESC LIMIT 1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .optional()?;
+            match last {
+                Some((lid, role, content)) if role == "user" && content == q2 => user_msg_id = Some(lid),
+                _ => user_msg_id = Some(conv::add_user(&c, id, &q2, &mode2)?),
+            }
             q2
         };
         let mut h = conv::history(&c, id)?;
         // history() pairs answered questions only; the new question is not in it.
         h.retain(|t| !t.question.is_empty());
-        Ok((id, question, h))
+        Ok((id, question, h, user_msg_id))
     })
     .await?;
     req.question = question;
@@ -545,13 +576,20 @@ async fn ask_stream(State(s): State<AppState>, Js(req): Js<crate::agent::StreamR
     let (rid, c2) = (run_id.clone(), cancel.clone());
     tokio::spawn(async move {
         let t0 = std::time::Instant::now();
-        let run = Run { cfg: &cfg, db: &db, cancel: c2.clone(), tx: tx.clone(), guard: &summ };
+        let partial_text: crate::agent::PartialText = Default::default();
+        let run = Run { cfg: &cfg, db: &db, cancel: c2.clone(), tx: tx.clone(), guard: &summ, partial_text: partial_text.clone() };
         let r = run.go(&req, &history, Some(conv_id), &rid).await;
         let (out, err) = match r {
             Ok(o) => (o, None),
             Err((e, o)) => {
                 if crate::agent::is_cancel(&e) {
-                    (Outcome2::stopped(o), None)
+                    let mut o = Outcome2::stopped(o);
+                    if o.answer.trim().is_empty() {
+                        // Stop: keep the text that was already streamed.
+                        let streamed = partial_text.lock().unwrap().clone();
+                        o.answer = crate::citations::clamp_citations(streamed.trim_end(), o.sources.len());
+                    }
+                    (o, None)
                 } else {
                     (o, Some(crate::llm::secret::redact(&e.to_string(), &cfg.all_keys())))
                 }
@@ -574,8 +612,20 @@ async fn ask_stream(State(s): State<AppState>, Js(req): Js<crate::agent::StreamR
                     out.stopped,
                     elapsed,
                     &out.scope,
+                    &out.warnings,
                 )
                 .ok();
+            }
+        }
+        if err.is_some() && message_id.is_none() {
+            // Failed with no answer: drop the question saved for this run, so
+            // the history does not fill with unanswered duplicates.
+            if let (Some(uid), Ok(c)) = (user_msg_id, db.conn()) {
+                let _ = c.execute(
+                    "DELETE FROM conv_messages WHERE id=?1 AND role='user' AND NOT EXISTS (
+                       SELECT 1 FROM conv_messages a WHERE a.conversation_id=?2 AND a.id>?1)",
+                    rusqlite::params![uid, conv_id],
+                );
             }
         }
         match err {
@@ -732,9 +782,11 @@ async fn summary_item(State(s): State<AppState>, Qs(q): Qs<SumItemQ>) -> R<Value
 async fn sum_status(State(s): State<AppState>) -> R<Value> {
     let db = s.db.clone();
     let conc = s.cfg().summarizer.concurrency.clamp(1, 8);
-    let (counts, paused, queue, avg) = blocking(move || {
+    let (counts, paused, cancelled, queue, avg) = blocking(move || {
         let c = db.conn()?;
-        Ok((summarizer::counts(&c)?, summarizer::is_paused(&c)?, summarizer::queue(&c, conc)?, summarizer::avg_job_secs(&c)?))
+        let paused = summarizer::is_paused(&c)?;
+        let cancelled = paused && summarizer::is_cancelled(&c)?;
+        Ok((summarizer::counts(&c)?, paused, cancelled, summarizer::queue(&c, conc)?, summarizer::avg_job_secs(&c)?))
     })
     .await?;
     let mut st = s.summ.status.lock().unwrap().clone();
@@ -753,15 +805,19 @@ async fn sum_status(State(s): State<AppState>) -> R<Value> {
         "status": st, "delay_ms": cfg.summarizer.delay_ms, "concurrency": conc, "model": cfg.summarizer_model(),
         "local_only": !(cfg.summarizer.use_cloud && cfg.cloud.enabled), "use_cloud": cfg.summarizer.use_cloud,
         "queue": queue, "remaining_jobs": left, "eta_secs": eta, "avg_job_secs": avg, "stats": stats,
-        "prompt_version": summarizer::PROMPT_VERSION,
+        "prompt_version": summarizer::PROMPT_VERSION, "cancelled": cancelled,
     })))
 }
 async fn sum_pause(State(s): State<AppState>) -> R<Value> {
-    summarizer::set_paused(&s.db.conn()?, true)?;
+    let c = s.db.conn()?;
+    summarizer::set_paused(&c, true)?;
+    summarizer::set_cancelled(&c, false)?;
     Ok(Json(json!({"paused": true})))
 }
 async fn sum_resume(State(s): State<AppState>) -> R<Value> {
-    summarizer::set_paused(&s.db.conn()?, false)?;
+    let c = s.db.conn()?;
+    summarizer::set_paused(&c, false)?;
+    summarizer::set_cancelled(&c, false)?;
     Ok(Json(json!({"paused": false})))
 }
 /// Stop the model requests in flight now and pause.
@@ -1086,6 +1142,13 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()> {
     let embed = EmbedHandle::default();
     let summ = Summarizer::new(cfg.clone(), db.clone(), embed.active.clone());
     let st = AppState { base: Arc::new(cfg.clone()), db, embed, summ: summ.clone() };
+    // Validate the bind and take the port before touching summary jobs, so a
+    // refused second `serve` never re-queues a live serve's running jobs.
+    let bind_host = cfg.server.bind.rsplit_once(':').map(|(h, _)| h.trim_matches(|c| c == '[' || c == ']')).unwrap_or("");
+    if !matches!(bind_host, "127.0.0.1" | "localhost" | "::1") {
+        anyhow::bail!("server.bind must be a loopback address (got {}); this app has no login", cfg.server.bind);
+    }
+    let l = tokio::net::TcpListener::bind(&cfg.server.bind).await?;
     if cfg.summarizer.autostart {
         let (recovered, plan) = summ.startup()?;
         tracing::info!("summarizer: re-queued {recovered} interrupted jobs; plan {plan:?}");
@@ -1103,11 +1166,6 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()> {
         });
     }
     let app = router(st);
-    let bind_host = cfg.server.bind.rsplit_once(':').map(|(h, _)| h.trim_matches(|c| c == '[' || c == ']')).unwrap_or("");
-    if !matches!(bind_host, "127.0.0.1" | "localhost" | "::1") {
-        anyhow::bail!("server.bind must be a loopback address (got {}); this app has no login", cfg.server.bind);
-    }
-    let l = tokio::net::TcpListener::bind(&cfg.server.bind).await?;
     tracing::info!("listening on http://{}", l.local_addr()?);
     axum::serve(l, app).await?;
     Ok(())

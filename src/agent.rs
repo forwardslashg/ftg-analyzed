@@ -90,6 +90,8 @@ pub struct Outcome {
     /// Chats this run could draw on (JSON list, or `"all"`), stored with the
     /// answer so later cloud runs know whether it may be reused as history.
     pub scope: Value,
+    /// Notices sent to the UI as warning events, stored with the answer.
+    pub warnings: Vec<String>,
 }
 
 fn emit(tx: &Sink, e: Event) {
@@ -467,8 +469,16 @@ fn scope_text(db: &Db, f: &Filters, tz: crate::tz::TzSpec) -> String {
     if s.is_empty() { String::new() } else { format!("Scope set by the user: {}.\n", s.join(", ")) }
 }
 
+/// Answer text streamed to the client so far, kept outside the streaming
+/// future so a Stop (which drops that future) can still return it.
+pub type PartialText = std::sync::Arc<std::sync::Mutex<String>>;
+
+fn note_partial(p: &PartialText, t: &str) {
+    p.lock().unwrap().push_str(t);
+}
+
 /// Streams the final answer over `blocks`; returns (answer, thinking).
-async fn stream_answer(prov: &Provider, opts: &ChatOpts, cancel: &Cancel, tx: &Sink, question: &str, history: &[crate::conversations::HistoryTurn], blocks: &[String]) -> Result<(String, String), LlmError> {
+async fn stream_answer(prov: &Provider, opts: &ChatOpts, cancel: &Cancel, tx: &Sink, question: &str, history: &[crate::conversations::HistoryTurn], blocks: &[String], partial: &PartialText) -> Result<(String, String), LlmError> {
     let user = format!("{}Sources:\n\n{}\n\nQuestion: {question}", history_block(history), blocks.join("\n\n"));
     let msgs = [ChatMsg::system(ANSWER_SYSTEM), ChatMsg::user(user)];
     let tx2 = tx.clone();
@@ -476,6 +486,7 @@ async fn stream_answer(prov: &Provider, opts: &ChatOpts, cancel: &Cancel, tx: &S
     // to the thinking block, not the answer.
     let mut in_think = false;
     let mut pending = String::new();
+    let part2 = partial.clone();
     let mut on = move |e: StreamEv<'_>| match e {
         StreamEv::Thinking(t) => emit(&tx2, Event::Thinking { text: t.to_string() }),
         StreamEv::Content(t) => {
@@ -502,6 +513,7 @@ async fn stream_answer(prov: &Provider, opts: &ChatOpts, cancel: &Cancel, tx: &S
                 if let Some(i) = pending.find("<think>") {
                     let before: String = pending.drain(..i).collect();
                     if !before.trim().is_empty() {
+                        note_partial(&part2, &before);
                         emit(&tx2, Event::Token { text: before });
                     }
                     pending.drain(..7);
@@ -513,14 +525,19 @@ async fn stream_answer(prov: &Provider, opts: &ChatOpts, cancel: &Cancel, tx: &S
                 let cut = pending.len() - keep;
                 if cut > 0 && pending.is_char_boundary(cut) {
                     let out: String = pending.drain(..cut).collect();
+                    note_partial(&part2, &out);
                     emit(&tx2, Event::Token { text: out });
                 }
                 break;
             }
         }
     };
-    let out = cancel.run(prov.chat_stream(&msgs, opts, &mut on)).await?;
+    let r = cancel.run(prov.chat_stream(&msgs, opts, &mut on)).await;
     drop(on);
+    let out = match r {
+        Ok(o) => o,
+        Err(e) => return Err(e),
+    };
     let (t2, content) = split_think(&out.content);
     let thinking = if out.thinking.is_empty() { t2 } else { out.thinking };
     Ok((content, thinking))
@@ -532,6 +549,8 @@ pub struct Run<'a> {
     pub cancel: Cancel,
     pub tx: Sink,
     pub guard: &'a dyn GpuGuard,
+    /// Answer text streamed so far (for Stop).
+    pub partial_text: PartialText,
 }
 
 impl Run<'_> {
@@ -541,8 +560,7 @@ impl Run<'_> {
         gate(self.cfg, &c, req.provider.as_deref(), req.confirm_cloud, filters)
     }
 
-    pub async fn fast(&self, req: &StreamRequest, history: &[crate::conversations::HistoryTurn], filters: Filters, prov: &Provider) -> Result<Outcome, AskError> {
-        let mut out = Outcome { provider: prov.label(), ..Default::default() };
+    pub async fn fast(&self, req: &StreamRequest, history: &[crate::conversations::HistoryTurn], filters: Filters, prov: &Provider, out: &mut Outcome) -> Result<(), AskError> {
         let k = self.cfg.ask.fast_k.clamp(1, 30);
         let step = Step { n: 1, action: "search".into(), label: label_for(self.db, "search", &json!({"query": req.question}), &filters), args: json!({"query": req.question}), thought: String::new(), result: String::new(), done: false };
         emit(&self.tx, Event::Step { step: step.clone() });
@@ -561,13 +579,13 @@ impl Run<'_> {
         if r.sources.is_empty() {
             out.answer = NOTHING_FOUND.into();
             emit(&self.tx, Event::Token { text: out.answer.clone() });
-            return Ok(out);
+            return Ok(());
         }
         let opts = ChatOpts { think: Some(false), ..Default::default() };
-        let (a, t) = stream_answer(prov, &opts, &self.cancel, &self.tx, &req.question, history, &r.blocks).await?;
+        let (a, t) = stream_answer(prov, &opts, &self.cancel, &self.tx, &req.question, history, &r.blocks, &self.partial_text).await?;
         out.answer = clamp_citations(&a, out.sources.len());
         out.thinking = t;
-        Ok(out)
+        Ok(())
     }
 
     pub async fn smart(&self, req: &StreamRequest, history: &[crate::conversations::HistoryTurn], filters: Filters, prov: &Provider, partial: &mut Outcome) -> Result<(), AskError> {
@@ -662,7 +680,7 @@ impl Run<'_> {
         let step = Step { n: partial.steps.len() + 1, action: "answer".into(), label: "Writing the answer".into(), args: json!({}), thought: String::new(), result: String::new(), done: false };
         emit(&self.tx, Event::Step { step: step.clone() });
         let ans_opts = ChatOpts { num_predict: Some(2000), ..opts };
-        let (a, t) = stream_answer(prov, &ans_opts, &self.cancel, &self.tx, &req.question, history, &ctx.blocks).await?;
+        let (a, t) = stream_answer(prov, &ans_opts, &self.cancel, &self.tx, &req.question, history, &ctx.blocks, &self.partial_text).await?;
         if !t.trim().is_empty() {
             if !partial.thinking.is_empty() {
                 partial.thinking.push_str("\n\n");
@@ -694,6 +712,7 @@ impl Run<'_> {
             .unwrap_or(Value::Null);
         // Cloud runs: earlier turns (cloud or local) only if their stored scope
         // is known and within the chats this run may send.
+        let mut warnings_out: Vec<String> = vec![];
         let (kept, dropped) = if prov.is_local() { (history.to_vec(), 0) } else { filter_history_for_cloud(history, &filters) };
         if dropped > 0 {
             let text = if dropped == 1 {
@@ -701,6 +720,7 @@ impl Run<'_> {
             } else {
                 format!("{dropped} earlier turns were left out of this cloud answer: they may quote chats that are not opted in to cloud.")
             };
+            warnings_out.push(text.clone());
             emit(&self.tx, Event::Warning { text });
         }
         // The saved scope covers what this run could reach and every earlier
@@ -709,14 +729,8 @@ impl Run<'_> {
         let scope = crate::conversations::union_scope(&scope, included);
         let history = kept.as_slice();
         if !smart {
-            return self
-                .fast(req, history, filters, &prov)
-                .await
-                .map(|mut o| {
-                    o.scope = scope.clone();
-                    o
-                })
-                .map_err(|e| (e, Outcome { provider: prov.label(), scope, ..Default::default() }));
+            let mut out = Outcome { provider: prov.label(), scope, warnings: warnings_out, ..Default::default() };
+            return self.fast(req, history, filters, &prov, &mut out).await.map(|()| out.clone()).map_err(|e| (e, out));
         }
         let local = prov.is_local();
         if local {
@@ -731,7 +745,7 @@ impl Run<'_> {
                 }
             }
         }
-        let mut partial = Outcome { provider: label, scope, ..Default::default() };
+        let mut partial = Outcome { provider: label, scope, warnings: warnings_out, ..Default::default() };
         let r = self.smart(req, history, filters, &prov, &mut partial).await;
         if local {
             self.guard.smart_end();

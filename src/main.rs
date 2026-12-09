@@ -100,6 +100,9 @@ enum Cmd {
         /// Print this build's mock version/build id (JSON) and exit.
         #[arg(long)]
         print_version: bool,
+        /// Allow binding to a non-loopback address (the mock has no auth).
+        #[arg(long)]
+        allow_remote: bool,
     },
     /// Print the configured server.bind (after config.local.toml and DA_BIND), for run.sh.
     #[command(hide = true)]
@@ -122,6 +125,11 @@ async fn main() -> Result<()> {
     } else {
         cfg
     };
+    if matches!(cli.cmd, Cmd::Serve | Cmd::Summarize { .. }) {
+        if let Some(w) = discord_analyzer::config::old_summarizer_defaults_warning(&cfg) {
+            eprintln!("{w}");
+        }
+    }
     match cli.cmd {
         Cmd::Import { paths, force } => {
             anyhow::ensure!(!paths.is_empty(), "give at least one file or folder");
@@ -204,6 +212,7 @@ async fn main() -> Result<()> {
             }
             if pause || resume {
                 discord_analyzer::summarizer::set_paused(&c, pause)?;
+                discord_analyzer::summarizer::set_cancelled(&c, false)?;
                 println!("summarizer {}", if pause { "paused" } else { "resumed" });
                 return Ok(());
             }
@@ -250,9 +259,10 @@ async fn main() -> Result<()> {
                 return Ok(());
             }
             let s = Summarizer::new(cfg.clone(), db.clone(), Default::default());
-            let (rec, p) = s.startup()?;
+            let (rec, p) = if plan_only { (0, s.plan_only()?) } else { s.startup()? };
             println!("re-queued {rec} interrupted jobs; planned {} days, {} weeks, {} months", p.day_jobs, p.week_jobs, p.month_jobs);
             if plan_only {
+                println!("plan only: running jobs were not touched");
                 return Ok(());
             }
             if discord_analyzer::summarizer::is_paused(&c)? {
@@ -364,7 +374,12 @@ async fn main() -> Result<()> {
         Cmd::MockOllama { print_version: true, .. } => {
             println!("{}", serde_json::json!({"mock": "discord-analyzer", "version": mock_ollama::MOCK_VERSION, "build": mock_ollama::MOCK_BUILD}));
         }
-        Cmd::MockOllama { bind, .. } => {
+        Cmd::MockOllama { bind, allow_remote, .. } => {
+            let host = bind.rsplit_once(':').map(|(h, _)| h.trim_matches(|c| c == '[' || c == ']')).unwrap_or("");
+            let loopback = matches!(host, "localhost" | "::1") || host.parse::<std::net::IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false);
+            if !loopback && !allow_remote {
+                anyhow::bail!("mock-ollama --bind must be a loopback address (got {bind}); pass --allow-remote to listen elsewhere");
+            }
             let (a, _) = mock_ollama::spawn_with(&bind, mock_ollama::MockOptions::from_env()).await?;
             println!("mock ollama on http://{a}  (set ollama.url to this)");
             tokio::signal::ctrl_c().await?;

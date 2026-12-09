@@ -226,9 +226,9 @@ axum server (127.0.0.1 only) ──▶ /api/* + React/Vite SPA (frontend/dist)
 | `?` | show the shortcuts |
 
 **Common flows in fewer clicks:**
-- Every citation (Ask chips and `[n]`, summary `m123` links, search results) opens the chat at that message, loads it if needed, and highlights it.
+- Every citation (Ask chips and `[n]`, summary citation chips, which show the cited message's author and date, search results) opens the chat at that message, loads it if needed, and highlights it.
 - The calendar button next to the chat name jumps to a date; "Jump to present" returns.
-- In Search, type `from:alice in:#general has:attachment during:2024-03 pizza`; the operators turn into chips you can remove with one click.
+- In Search, type `from:alice in:#general has:attachment during:2024-03 pizza`; the operators turn into chips you can remove with one click. Each new search from the box replaces the previous operator chips (a plain query clears them); filters you set in the filter bar stay. "Clear all" removes every chip. Date operators use the app's timezone.
 - In Summaries, "Summarize all" queues every chat; reorder with the arrows, hold a chat, pause, resume or cancel, and see the ETA.
 - On the Ask tab the sidebar becomes your question history (rename, delete). The composer has the Fast/Smart switch and a filter button to limit a question to a chat, author or dates.
 

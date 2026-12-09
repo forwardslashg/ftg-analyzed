@@ -37,6 +37,9 @@ async fn writes_markdown_and_resumes_after_restart() {
     let c = db.conn().unwrap();
     let crashed = summarizer::claim(&c, 3).unwrap().unwrap();
     assert_eq!(count(&db, "SELECT COUNT(*) FROM summary_jobs WHERE status='running'"), 1);
+    // The crashed process is gone: give the job a dead owner pid (pid 2^22 is
+    // above pid_max, so it cannot be alive).
+    c.execute("UPDATE summary_jobs SET owner_pid=4194304 WHERE id=?1", [crashed.id]).unwrap();
     drop(s1);
 
     // "Restart": a new summarizer re-queues the interrupted job and finishes.

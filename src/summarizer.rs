@@ -33,6 +33,17 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+tokio::task_local! {
+    /// Model calls made by the summary job running in this task (cache hits
+    /// and model-free days don't count), so a job that did no model work can
+    /// be left out of the ETA average.
+    static JOB_MODEL_CALLS: std::cell::Cell<u64>;
+}
+
+fn note_model_call() {
+    let _ = JOB_MODEL_CALLS.try_with(|c| c.set(c.get() + 1));
+}
+
 use crate::cancel::Cancel;
 use crate::config::Config;
 use crate::db::{now_ms, Db};
@@ -425,22 +436,69 @@ pub fn plan(c: &mut Connection, tz: TzSpec) -> Result<PlanReport> {
 }
 
 
+/// A running job whose heartbeat is older than this is treated as abandoned
+/// (its owner crashed without the pid disappearing, e.g. pid reuse).
+pub const LEASE_STALE_MS: i64 = 120_000;
+
+/// Is a process with this pid alive on this machine? Unknown platforms: yes
+/// (then only the heartbeat decides).
+fn pid_alive(pid: i64) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    if cfg!(target_os = "linux") {
+        std::path::Path::new(&format!("/proc/{pid}")).exists()
+    } else {
+        true
+    }
+}
+
+/// Re-queues jobs left `running` by a process that is gone: no owner, owner
+/// pid not alive, or heartbeat older than `LEASE_STALE_MS`. Jobs a live
+/// process is still working on (a running `serve`) are left alone, so a CLI
+/// `summarize` or a refused second `serve` never makes work run twice.
 pub fn recover(c: &Connection) -> Result<usize> {
-    Ok(c.execute("UPDATE summary_jobs SET status='pending' WHERE status='running'", [])?)
+    let now = now_ms();
+    let running: Vec<(i64, Option<i64>, Option<i64>)> = c
+        .prepare("SELECT id, owner_pid, heartbeat_ms FROM summary_jobs WHERE status='running'")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<Result<_, _>>()?;
+    let me = std::process::id() as i64;
+    let mut n = 0;
+    for (id, pid, hb) in running {
+        let stale = hb.map(|h| now - h > LEASE_STALE_MS).unwrap_or(true);
+        let owner_gone = match pid {
+            Some(p) if p == me => false,
+            Some(p) => !pid_alive(p),
+            None => true,
+        };
+        if owner_gone || stale {
+            n += c.execute(
+                "UPDATE summary_jobs SET status='pending', owner_pid=NULL, heartbeat_ms=NULL WHERE id=?1 AND status='running'",
+                [id],
+            )?;
+        }
+    }
+    Ok(n)
+}
+
+/// Refresh the lease of the running jobs this process owns.
+pub fn heartbeat(c: &Connection) -> Result<usize> {
+    Ok(c.execute("UPDATE summary_jobs SET heartbeat_ms=?1 WHERE status='running' AND owner_pid=?2", params![now_ms(), std::process::id() as i64])?)
 }
 
 /// Next runnable job: dependencies done, chat not held; queued chats first in
 /// queue order, then everything else; oldest periods first within a chat.
 pub fn claim(c: &Connection, max_attempts: i64) -> Result<Option<Job>> {
     Ok(c.query_row(
-        "UPDATE summary_jobs SET status='running', attempts=attempts+1, started_at=?1, updated_at=?1 WHERE id = (
+        "UPDATE summary_jobs SET status='running', attempts=attempts+1, started_at=?1, updated_at=?1, owner_pid=?3, heartbeat_ms=?1 WHERE id = (
            SELECT s.id FROM summary_jobs s LEFT JOIN summary_queue q ON q.channel_id=s.channel_id
            WHERE s.status='pending' AND COALESCE(q.held,0)=0 AND NOT EXISTS (
              SELECT 1 FROM job_deps d JOIN summary_jobs j ON j.id=d.dep_id
              WHERE d.job_id=s.id AND NOT (j.status='done' OR (j.status='error' AND j.attempts>=?2)))
            ORDER BY (q.position IS NULL), q.position, s.period_end, CASE s.level WHEN 'day' THEN 0 WHEN 'week' THEN 1 ELSE 2 END, s.id LIMIT 1)
          RETURNING id, channel_id, level, period, period_start, period_end",
-        params![now_ms(), max_attempts],
+        params![now_ms(), max_attempts, std::process::id() as i64],
         |r| Ok(Job { id: r.get(0)?, channel_id: r.get(1)?, level: r.get(2)?, period: r.get(3)?, start: r.get(4)?, end: r.get(5)? }),
     )
     .optional()?)
@@ -460,10 +518,22 @@ pub fn set_paused(c: &Connection, paused: bool) -> Result<()> {
     Ok(())
 }
 
+pub const CANCELLED_KEY: &str = "summarizer.cancelled";
+
+/// Was the last stop a Cancel (shown as "Cancelled" rather than "Paused")?
+pub fn is_cancelled(c: &Connection) -> Result<bool> {
+    Ok(crate::db::meta_get(c, CANCELLED_KEY)?.as_deref() == Some("1"))
+}
+
+pub fn set_cancelled(c: &Connection, v: bool) -> Result<()> {
+    crate::db::meta_set(c, CANCELLED_KEY, if v { "1" } else { "0" })
+}
+
 /// Ask whichever process runs the summarizer (serve or the CLI) to cancel
 /// the requests in flight now; it also pauses, so nothing restarts.
 pub fn request_cancel(c: &Connection) -> Result<()> {
     set_paused(c, true)?;
+    set_cancelled(c, true)?;
     crate::db::meta_set(c, CANCEL_KEY, &now_ms().to_string())
 }
 fn take_cancel_request(c: &Connection) -> Result<bool> {
@@ -563,7 +633,8 @@ pub fn queue_all(c: &Connection) -> Result<usize> {
     let chans: Vec<String> = c
         .prepare(
             "SELECT j.channel_id FROM summary_jobs j WHERE j.channel_id NOT IN (SELECT channel_id FROM summary_queue)
-             GROUP BY j.channel_id ORDER BY MAX(j.period_end) DESC, j.channel_id",
+             GROUP BY j.channel_id
+             ORDER BY (SELECT MAX(m.ts) FROM messages m WHERE m.channel_id=j.channel_id) DESC, MAX(j.period_end) DESC, j.channel_id",
         )?
         .query_map([], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
@@ -572,6 +643,7 @@ pub fn queue_all(c: &Connection) -> Result<usize> {
     }
     c.execute("UPDATE summary_queue SET held=0", [])?;
     set_paused(c, false)?;
+    set_cancelled(c, false)?;
     Ok(chans.len())
 }
 
@@ -697,7 +769,9 @@ impl Summarizer {
     /// stops) and pause. Interrupted jobs go back to pending; finished
     /// pieces stay cached.
     pub fn cancel_now(&self) -> Result<()> {
-        set_paused(&self.db.conn()?, true)?;
+        let c = self.db.conn()?;
+        set_paused(&c, true)?;
+        set_cancelled(&c, true)?;
         self.cancel.lock().unwrap().cancel();
         Ok(())
     }
@@ -760,6 +834,7 @@ impl Summarizer {
                 msgs.push(ChatMsg::user("That was not valid JSON. Reply with only the JSON object, nothing else."));
             }
             self.stats.llm_calls.fetch_add(1, Ordering::SeqCst);
+            note_model_call();
             let out = cancel.run(prov.chat_with(&msgs, &opts)).await.map_err(|e| anyhow::Error::new(e))?;
             last_raw = out.content;
             if let Some(v) = parse_lenient(&last_raw) {
@@ -1024,8 +1099,8 @@ impl Summarizer {
         tx.execute("DELETE FROM summaries_fts WHERE channel_id=?1 AND level=?2 AND period=?3", params![job.channel_id, job.level, job.period])?;
         tx.execute("INSERT INTO summaries_fts(content,channel_id,level,period) VALUES(?1,?2,?3,?4)", params![md, job.channel_id, job.level, job.period])?;
         tx.execute(
-            "UPDATE summary_jobs SET status='done', error=NULL, updated_at=?2, duration_ms=?3 WHERE id=?1",
-            params![job.id, now_ms(), t0.elapsed().as_millis() as i64],
+            "UPDATE summary_jobs SET status='done', error=NULL, updated_at=?2, duration_ms=CASE WHEN ?4 > 0 THEN ?3 ELSE duration_ms END, owner_pid=NULL, heartbeat_ms=NULL WHERE id=?1",
+            params![job.id, now_ms(), t0.elapsed().as_millis() as i64, JOB_MODEL_CALLS.try_with(|c| c.get()).unwrap_or(1) as i64],
         )?;
         tx.commit()?;
         Ok(())
@@ -1038,6 +1113,12 @@ impl Summarizer {
         let _ = take_cancel_request(&self.db.conn()?);
         let p = plan_checked(&self.cfg, &mut self.db.conn()?)?;
         Ok((n, p))
+    }
+
+    /// Plan jobs for new messages without recovering running jobs and without
+    /// clearing a pending cancel request (CLI `--plan-only`).
+    pub fn plan_only(&self) -> Result<PlanReport> {
+        plan_checked(&self.cfg, &mut self.db.conn()?)
     }
 
     fn finish(&self, job: &Job, r: &Result<()>) -> Result<bool> {
@@ -1070,7 +1151,7 @@ impl Summarizer {
         let mut claimed = 0u64;
         *self.cancel.lock().unwrap() = Cancel::new();
         self.status.lock().unwrap().running = true;
-        let mut set: tokio::task::JoinSet<(Job, Result<()>)> = tokio::task::JoinSet::new();
+        let mut set: tokio::task::JoinSet<(Job, Result<()>, u64)> = tokio::task::JoinSet::new();
         let mut failed_recently = false;
         loop {
             if self.stop.load(Ordering::SeqCst) {
@@ -1085,6 +1166,7 @@ impl Summarizer {
             if self.current_cancel().is_cancelled() {
                 break;
             }
+            let _ = heartbeat(&self.db.conn()?);
             let paused = is_paused(&self.db.conn()?)?;
             self.status.lock().unwrap().paused = paused;
             let yielding = (self.cfg.summarizer.yield_to_embedding && self.embedding_active.load(Ordering::SeqCst))
@@ -1097,8 +1179,13 @@ impl Summarizer {
                     self.status.lock().unwrap().in_flight.push(format!("{} {} {}", job.channel_id, job.level, job.period));
                     let me = self.clone();
                     set.spawn(async move {
-                        let r = me.run_job(&job).await;
-                        (job, r)
+                        let (r, calls) = JOB_MODEL_CALLS
+                            .scope(std::cell::Cell::new(0), async {
+                                let r = me.run_job(&job).await;
+                                (r, JOB_MODEL_CALLS.with(|c| c.get()))
+                            })
+                            .await;
+                        (job, r, calls)
                     });
                     if max_jobs.map(|m| claimed >= m).unwrap_or(false) {
                         break;
@@ -1126,7 +1213,7 @@ impl Summarizer {
                 _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => None,
             };
             if let Some(r) = next {
-                let (job, res) = r.map_err(|e| anyhow::anyhow!("summary task: {e}"))?;
+                let (job, res, _calls) = r.map_err(|e| anyhow::anyhow!("summary task: {e}"))?;
                 self.status.lock().unwrap().in_flight.retain(|x| x != &format!("{} {} {}", job.channel_id, job.level, job.period));
                 if self.finish(&job, &res)? {
                     done += 1;
@@ -1146,7 +1233,7 @@ impl Summarizer {
         }
         // Jobs in flight: on cancel they end at once (requests dropped).
         while let Some(r) = set.join_next().await {
-            let (job, res) = r.map_err(|e| anyhow::anyhow!("summary task: {e}"))?;
+            let (job, res, _calls) = r.map_err(|e| anyhow::anyhow!("summary task: {e}"))?;
             if self.finish(&job, &res)? {
                 done += 1;
             }
