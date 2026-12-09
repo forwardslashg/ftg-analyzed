@@ -138,7 +138,13 @@ export function SummariesPanel({ channelId, guildId, open, onJump }: { channelId
       <div className="split-right">
         {sel && item ? (
           item.data ? <SummaryView data={item.data} title={title} meta={`${sel.level} · ${item.model ?? ""}${item.data.messages ? ` · ${item.data.messages} messages` : ""}`} onJump={onJump} />
-            : <Markdown text={item.content} />
+            : <div>
+                <div className="row upgrade-note">
+                  <span className="muted small grow">Written by the older summarizer, so there are no citations to jump to.</span>
+                  <button type="button" title="Queue every older summary to be redone with the structured format" onClick={() => act(api.sumUpgrade().then((r) => setMsg(`${r.requeued} older summaries queued`)))}>Redo older summaries</button>
+                </div>
+                <Markdown text={item.content} />
+              </div>
         ) : <div className="muted center">Select a finished period.</div>}
       </div>
     </div>

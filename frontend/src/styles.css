@@ -359,3 +359,4 @@ button.linklike { background: none; border: none; color: var(--accent); text-dec
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 1ms !important; transition-duration: 1ms !important; }
 }
+.upgrade-note { margin: 0 0 12px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 8px; }
