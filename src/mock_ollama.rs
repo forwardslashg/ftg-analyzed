@@ -65,6 +65,10 @@ pub struct MockOptions {
     pub parallel_penalty: f64,
     /// Summary requests (JSON format with a "topics" schema) get invalid JSON.
     pub bad_json: bool,
+    /// Simulate this many generated tokens per reply, whatever the text
+    /// (benchmarks: old and new prompts then cost the same to decode).
+    /// Env DA_MOCK_OUTPUT_TOKENS.
+    pub output_tokens: Option<usize>,
     /// Agent steps never choose "answer" (to test the step budget).
     pub agent_never_answers: bool,
 }
@@ -84,6 +88,7 @@ impl MockOptions {
             slots: env_num("DA_MOCK_SLOTS").unwrap_or(0.0) as usize,
             parallel_penalty: env_num("DA_MOCK_PARALLEL_PENALTY").unwrap_or(0.3),
             bad_json: false,
+            output_tokens: env_num("DA_MOCK_OUTPUT_TOKENS").map(|v| v as usize).filter(|v| *v > 0),
             agent_never_answers: false,
         }
     }
@@ -314,7 +319,7 @@ async fn mock_chat(b: Value, c: Arc<Counters>, opts: MockOptions, sem: Option<Ar
     c.max_active.fetch_max(now, Ordering::SeqCst);
     let mut guard = ActiveGuard { c: c.clone(), done: false };
     let pre = opts.latency_ms + if opts.prefill_chars_per_ms > 0 { (input_chars as u64) / opts.prefill_chars_per_ms } else { 0 };
-    let tokens = (content.len() + thinking.len()).div_ceil(4).max(1);
+    let tokens = opts.output_tokens.unwrap_or_else(|| (content.len() + thinking.len()).div_ceil(4)).max(1);
     let (tms, pen) = (opts.token_ms, opts.parallel_penalty);
     let token_delay = move |c: &Counters| {
         let act = c.active.load(Ordering::SeqCst).max(1) as f64;
