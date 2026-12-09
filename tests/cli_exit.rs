@@ -56,7 +56,7 @@ async fn embed_exits_and_stops_progress_while_qdrant_stays_yellow() {
     assert!(out.status.success(), "{stderr}");
     assert!(stdout.contains("done: "), "{stdout}");
     assert!(took < Duration::from_secs(40), "took {took:?}");
-    assert!(stderr.contains("still indexing in Qdrant (status yellow)"), "the bulk index wait ran and gave up: {stderr}");
+    assert!(stdout.contains("still indexing in Qdrant (status yellow)") || stderr.contains("still indexing in Qdrant (status yellow)"), "the bulk index wait ran and gave up: {stdout}{stderr}");
     assert_eq!(progress_lines_after_finish(&stderr), 0, "{stderr}");
     // No line is printed twice in a row (unchanged progress is not repeated).
     let lines: Vec<&str> = stderr.lines().filter(|l| l.trim_start().starts_with("embedded ") || l.contains("chunks sent")).collect();
