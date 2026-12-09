@@ -357,9 +357,10 @@ async fn v3_migration_removes_stale_roots_and_skips_bad_roots() {
     let rows = roots_rows(&db2);
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert!(rows[0].1.ends_with("jan-export"), "{rows:?}");
-    // v3 rebuilt the roots once; v4 (embed_skip_model) is the current version.
+    // v3 rebuilt the roots once; later migrations (v4 embed_skip_model, v5
+    // summarizer v2) run on top and must not redo it.
     let v: String = db2.conn().unwrap().query_row("SELECT value FROM meta WHERE key='schema_version'", [], |r| r.get(0)).unwrap();
-    assert_eq!(v, "4");
+    assert_eq!(v, "5");
     let r = reqwest::get(format!("{base}/api/media/{}/0", rowid_for(&db, "770"))).await.unwrap();
     assert_eq!(r.status(), 404, "stale root removed");
     set_local_path(&db, "770", &root.join("a_files/pic.png"));

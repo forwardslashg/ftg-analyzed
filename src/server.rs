@@ -85,6 +85,7 @@ impl From<LlmError> for ApiError {
             LlmError::CloudDisabled | LlmError::NotOptedIn(_) | LlmError::NotConfirmed | LlmError::NoKey(_) => StatusCode::FORBIDDEN,
             LlmError::UnknownProvider(_) => StatusCode::BAD_REQUEST,
             LlmError::Request(_) => StatusCode::BAD_GATEWAY,
+            LlmError::Cancelled => StatusCode::from_u16(499).unwrap_or(StatusCode::BAD_REQUEST),
         };
         ApiError::new(code, e.to_string())
     }
@@ -175,6 +176,12 @@ pub fn router(st: AppState) -> Router {
         .route("/summarizer/pause", post(sum_pause))
         .route("/summarizer/resume", post(sum_resume))
         .route("/summarizer/plan", post(sum_plan))
+        .route("/summarizer/cancel", post(sum_cancel))
+        .route("/summarizer/queue", get(sum_queue))
+        .route("/summarizer/queue/all", post(sum_queue_all))
+        .route("/summarizer/queue/order", post(sum_queue_order))
+        .route("/summarizer/queue/hold", post(sum_queue_hold))
+        .route("/summarizer/upgrade", post(sum_upgrade))
         .route("/embed/status", get(embed_status))
         .route("/embed/start", post(embed_start))
         .route("/cloud", get(cloud_status))
@@ -511,9 +518,12 @@ async fn summary_item(State(s): State<AppState>, Qs(q): Qs<SumItemQ>) -> R<Value
         blocking(move || {
             let c = db.conn()?;
             let v = c.query_row(
-                "SELECT content, path, model, created_at FROM summaries WHERE channel_id=?1 AND level=?2 AND period=?3",
+                "SELECT content, path, model, created_at, data_json FROM summaries WHERE channel_id=?1 AND level=?2 AND period=?3",
                 rusqlite::params![q.channel, q.level, q.period],
-                |r| Ok(json!({"content": r.get::<_, String>(0)?, "path": r.get::<_, String>(1)?, "model": r.get::<_, Option<String>>(2)?, "created_at": r.get::<_, Option<i64>>(3)?})),
+                |r| {
+                    let data: Option<Value> = r.get::<_, Option<String>>(4)?.and_then(|j| serde_json::from_str(&j).ok());
+                    Ok(json!({"content": r.get::<_, String>(0)?, "path": r.get::<_, String>(1)?, "model": r.get::<_, Option<String>>(2)?, "created_at": r.get::<_, Option<i64>>(3)?, "data": data}))
+                },
             )?;
             Ok(v)
         })
@@ -523,15 +533,30 @@ async fn summary_item(State(s): State<AppState>, Qs(q): Qs<SumItemQ>) -> R<Value
 
 async fn sum_status(State(s): State<AppState>) -> R<Value> {
     let db = s.db.clone();
-    let counts = blocking(move || {
+    let conc = s.cfg().summarizer.concurrency.clamp(1, 8);
+    let (counts, paused, queue, avg) = blocking(move || {
         let c = db.conn()?;
-        Ok((summarizer::counts(&c)?, summarizer::is_paused(&c)?))
+        Ok((summarizer::counts(&c)?, summarizer::is_paused(&c)?, summarizer::queue(&c, conc)?, summarizer::avg_job_secs(&c)?))
     })
     .await?;
     let mut st = s.summ.status.lock().unwrap().clone();
-    st.counts = counts.0;
-    st.paused = counts.1;
-    Ok(Json(json!({"status": st, "delay_ms": s.cfg().summarizer.delay_ms, "concurrency": s.cfg().summarizer.concurrency, "model": s.cfg().summarizer_model(), "local_only": true})))
+    st.counts = counts;
+    st.paused = paused;
+    let left: i64 = queue.iter().filter(|q| !q.held).map(|q| q.pending + q.running).sum();
+    let eta = avg.map(|a| (left as f64 * a / conc as f64).ceil() as i64);
+    let ss = &s.summ.stats;
+    let stats = json!({
+        "llm_calls": ss.llm_calls.load(Ordering::SeqCst), "cache_hits": ss.cache_hits.load(Ordering::SeqCst),
+        "trivial": ss.trivial.load(Ordering::SeqCst), "reused": ss.reused.load(Ordering::SeqCst),
+        "fallbacks": ss.fallbacks.load(Ordering::SeqCst), "retries": ss.retries.load(Ordering::SeqCst),
+    });
+    let cfg = s.cfg();
+    Ok(Json(json!({
+        "status": st, "delay_ms": cfg.summarizer.delay_ms, "concurrency": conc, "model": cfg.summarizer_model(),
+        "local_only": !(cfg.summarizer.use_cloud && cfg.cloud.enabled), "use_cloud": cfg.summarizer.use_cloud,
+        "queue": queue, "remaining_jobs": left, "eta_secs": eta, "avg_job_secs": avg, "stats": stats,
+        "prompt_version": summarizer::PROMPT_VERSION,
+    })))
 }
 async fn sum_pause(State(s): State<AppState>) -> R<Value> {
     summarizer::set_paused(&s.db.conn()?, true)?;
@@ -540,6 +565,48 @@ async fn sum_pause(State(s): State<AppState>) -> R<Value> {
 async fn sum_resume(State(s): State<AppState>) -> R<Value> {
     summarizer::set_paused(&s.db.conn()?, false)?;
     Ok(Json(json!({"paused": false})))
+}
+/// Stop the model requests in flight now and pause.
+async fn sum_cancel(State(s): State<AppState>) -> R<Value> {
+    s.summ.cancel_now()?;
+    Ok(Json(json!({"paused": true, "cancelled": true})))
+}
+async fn sum_queue(State(s): State<AppState>) -> R<Value> {
+    let db = s.db.clone();
+    let conc = s.cfg().summarizer.concurrency.clamp(1, 8);
+    Ok(Json(json!({"queue": blocking(move || summarizer::queue(&db.conn()?, conc)).await?})))
+}
+async fn sum_queue_all(State(s): State<AppState>) -> R<Value> {
+    let db = s.db.clone();
+    let n = blocking(move || summarizer::queue_all(&db.conn()?)).await?;
+    Ok(Json(json!({"added": n, "paused": false})))
+}
+#[derive(Deserialize)]
+struct QueueOrder {
+    channels: Vec<String>,
+}
+async fn sum_queue_order(State(s): State<AppState>, Js(q): Js<QueueOrder>) -> R<Value> {
+    if q.channels.len() > 10_000 {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "too many channels"));
+    }
+    let db = s.db.clone();
+    blocking(move || summarizer::queue_order(&db.conn()?, &q.channels)).await?;
+    Ok(Json(json!({"ok": true})))
+}
+#[derive(Deserialize)]
+struct QueueHold {
+    channel: String,
+    held: bool,
+}
+async fn sum_queue_hold(State(s): State<AppState>, Js(q): Js<QueueHold>) -> R<Value> {
+    let db = s.db.clone();
+    blocking(move || summarizer::set_held(&db.conn()?, &q.channel, q.held)).await?;
+    Ok(Json(json!({"ok": true})))
+}
+/// Regenerate summaries from before the structured format.
+async fn sum_upgrade(State(s): State<AppState>) -> R<Value> {
+    let db = s.db.clone();
+    Ok(Json(json!({"requeued": blocking(move || summarizer::upgrade_old(&db.conn()?)).await?})))
 }
 async fn sum_plan(State(s): State<AppState>) -> R<Value> {
     let db = s.db.clone();
@@ -824,17 +891,18 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()> {
     if cfg.summarizer.autostart {
         let (recovered, plan) = summ.startup()?;
         tracing::info!("summarizer: re-queued {recovered} interrupted jobs; plan {plan:?}");
-        for i in 0..cfg.summarizer.concurrency.clamp(1, 4) {
-            let s = summ.clone();
-            tokio::spawn(async move {
-                if i > 0 {
-                    tokio::time::sleep(std::time::Duration::from_secs(i as u64)).await;
-                }
+        // One worker loop; it runs `concurrency` jobs at once. A cancel ends
+        // a run (and pauses); the loop starts the next one, which waits.
+        let s = summ.clone();
+        tokio::spawn(async move {
+            while !s.stop.load(Ordering::SeqCst) {
                 if let Err(e) = s.run(false, None).await {
                     tracing::warn!("summarizer stopped: {e:#}");
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                 }
-            });
-        }
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            }
+        });
     }
     let app = router(st);
     let bind_host = cfg.server.bind.rsplit_once(':').map(|(h, _)| h.trim_matches(|c| c == '[' || c == ']')).unwrap_or("");

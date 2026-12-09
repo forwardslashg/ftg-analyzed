@@ -118,6 +118,19 @@ pub struct SummarizerCfg {
     /// Defaults to ollama.chat_model.
     pub model: Option<String>,
     pub yield_to_embedding: bool,
+    /// New sessions start after this much quiet (seconds).
+    pub session_gap_secs: i64,
+    /// Small sessions are batched into one request until it holds this many chars.
+    pub batch_min_chars: usize,
+    /// A day with at most this many messages and fewer than `trivial_max_chars`
+    /// characters in total is summarized without the model.
+    pub trivial_max_messages: usize,
+    pub trivial_max_chars: usize,
+    /// Cap on generated tokens per call.
+    pub max_output_tokens: i64,
+    /// Summarize opted-in chats with the cloud provider. OFF by default and
+    /// only effective when cloud.enabled is on AND the chat is opted in.
+    pub use_cloud: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -221,12 +234,18 @@ impl Default for SummarizerCfg {
     fn default() -> Self {
         Self {
             autostart: true,
-            concurrency: 1,
-            delay_ms: 3000,
-            max_input_chars: 20000,
+            concurrency: 2,
+            delay_ms: 0,
+            max_input_chars: 12000,
             max_attempts: 3,
             model: None,
             yield_to_embedding: true,
+            session_gap_secs: 1800,
+            batch_min_chars: 1500,
+            trivial_max_messages: 3,
+            trivial_max_chars: 40,
+            max_output_tokens: 900,
+            use_cloud: false,
         }
     }
 }

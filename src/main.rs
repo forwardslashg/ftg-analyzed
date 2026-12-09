@@ -45,6 +45,21 @@ enum Cmd {
         /// changed) for the current timezone setting.
         #[arg(long)]
         rebuild_tz: bool,
+        /// Stop the model requests in flight now (also in a running server) and pause.
+        #[arg(long)]
+        cancel: bool,
+        /// Put every chat in the summarize-all queue (most recent first) and resume.
+        #[arg(long)]
+        all: bool,
+        /// Print the queue with progress and ETA.
+        #[arg(long)]
+        queue: bool,
+        /// Move these chats (channel ids, comma separated) to the front of the queue.
+        #[arg(long, value_delimiter = ',')]
+        prioritize: Vec<String>,
+        /// Re-queue summaries made before the structured format, to regenerate them.
+        #[arg(long)]
+        upgrade: bool,
     },
     /// Start the web UI + API.
     Serve,
@@ -178,7 +193,7 @@ async fn main() -> Result<()> {
                 println!("{skipped_all} chunks are skipped in total (see the warnings above; retry them with ./run.sh embed --retry-skipped)");
             }
         }
-        Cmd::Summarize { plan_only, pause, resume, rebuild_tz } => {
+        Cmd::Summarize { plan_only, pause, resume, rebuild_tz, cancel, all, queue, prioritize, upgrade } => {
             let db = Db::open(&cfg.db_path())?;
             let c = db.conn()?;
             if rebuild_tz {
@@ -192,6 +207,42 @@ async fn main() -> Result<()> {
                 println!("summarizer {}", if pause { "paused" } else { "resumed" });
                 return Ok(());
             }
+            if cancel {
+                discord_analyzer::summarizer::request_cancel(&c)?;
+                println!("summarizer cancel requested: requests in flight stop within a second and the summarizer is paused (resume with --resume)");
+                return Ok(());
+            }
+            if upgrade {
+                let n = discord_analyzer::summarizer::upgrade_old(&c)?;
+                println!("re-queued {n} summaries made before the structured format");
+            }
+            if all {
+                let n = discord_analyzer::summarizer::queue_all(&c)?;
+                println!("queued {n} more chats; summarizer resumed");
+            }
+            if !prioritize.is_empty() {
+                discord_analyzer::summarizer::queue_order(&c, &prioritize)?;
+                println!("moved {} chats to the front of the queue", prioritize.len());
+            }
+            if queue {
+                let conc = cfg.summarizer.concurrency.clamp(1, 8);
+                for (i, q) in discord_analyzer::summarizer::queue(&c, conc)?.iter().enumerate() {
+                    let eta = q.eta_secs.map(|s| format!("~{}m{:02}s", s / 60, s % 60)).unwrap_or_else(|| "-".into());
+                    println!(
+                        "{:>3}. {}#{} ({})  {}/{} done, {} pending, {} errors{}  eta {eta}",
+                        i + 1,
+                        if q.guild_name.is_empty() { String::new() } else { format!("{} ", q.guild_name) },
+                        q.channel_name,
+                        q.channel_id,
+                        q.done,
+                        q.total,
+                        q.pending + q.running,
+                        q.errors,
+                        if q.held { " (held)" } else { "" }
+                    );
+                }
+                return Ok(());
+            }
             let s = Summarizer::new(cfg.clone(), db.clone(), Default::default());
             let (rec, p) = s.startup()?;
             println!("re-queued {rec} interrupted jobs; planned {} days, {} weeks, {} months", p.day_jobs, p.week_jobs, p.month_jobs);
@@ -201,14 +252,27 @@ async fn main() -> Result<()> {
             if discord_analyzer::summarizer::is_paused(&c)? {
                 println!("note: summarizer is paused (run with --resume to unpause); waiting...");
             }
-            let stop = s.stop.clone();
+            let s2 = s.clone();
             tokio::spawn(async move {
                 let _ = tokio::signal::ctrl_c().await;
-                eprintln!("stopping after the current job...");
-                stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                eprintln!("stopping: cancelling the requests in flight (finished pieces are cached; run again to continue)");
+                s2.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                s2.cancel_in_flight();
             });
+            let t0 = std::time::Instant::now();
             let n = s.run(true, None).await?;
-            println!("summarized {n} periods; {:?}", discord_analyzer::summarizer::counts(&c)?);
+            let st = &s.stats;
+            use std::sync::atomic::Ordering::SeqCst;
+            println!(
+                "summarized {n} periods in {:.1}s ({} model calls, {} cache hits, {} trivial, {} reused, {} fallbacks); {:?}",
+                t0.elapsed().as_secs_f64(),
+                st.llm_calls.load(SeqCst),
+                st.cache_hits.load(SeqCst),
+                st.trivial.load(SeqCst),
+                st.reused.load(SeqCst),
+                st.fallbacks.load(SeqCst),
+                discord_analyzer::summarizer::counts(&c)?
+            );
         }
         Cmd::Prune { yes } => {
             let r = discord_analyzer::admin::prune_collections(&cfg, yes).await?;

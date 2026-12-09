@@ -182,6 +182,26 @@ fn migrate(c: &Connection) -> Result<()> {
         v = 4;
         set_schema_version(c, v)?;
     }
+    // v5: summarizer v2. Structured summaries, a cache of model outputs, the
+    // chat queue, and job timing for the ETA. Existing summaries stay as they
+    // are (Markdown only) until they are regenerated.
+    if v < 5 {
+        if !has_column(c, "summaries", "data_json")? {
+            c.execute_batch("ALTER TABLE summaries ADD COLUMN data_json TEXT;")?;
+        }
+        if !has_column(c, "summary_jobs", "started_at")? {
+            c.execute_batch("ALTER TABLE summary_jobs ADD COLUMN started_at INTEGER;")?;
+        }
+        if !has_column(c, "summary_jobs", "duration_ms")? {
+            c.execute_batch("ALTER TABLE summary_jobs ADD COLUMN duration_ms INTEGER;")?;
+        }
+        c.execute_batch(
+            "CREATE TABLE IF NOT EXISTS summary_cache(key TEXT PRIMARY KEY, data_json TEXT NOT NULL, model TEXT, created_at INTEGER);
+             CREATE TABLE IF NOT EXISTS summary_queue(channel_id TEXT PRIMARY KEY, position INTEGER NOT NULL, held INTEGER NOT NULL DEFAULT 0, added_at INTEGER);",
+        )?;
+        v = 5;
+        set_schema_version(c, v)?;
+    }
     Ok(())
 }
 
