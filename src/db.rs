@@ -202,6 +202,18 @@ fn migrate(c: &Connection) -> Result<()> {
         v = 5;
         set_schema_version(c, v)?;
     }
+    // v6: Ask conversation history.
+    if v < 6 {
+        c.execute_batch(
+            "CREATE TABLE IF NOT EXISTS conversations(id INTEGER PRIMARY KEY, title TEXT NOT NULL, mode TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS conv_messages(id INTEGER PRIMARY KEY AUTOINCREMENT, conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+               role TEXT NOT NULL, content TEXT NOT NULL, mode TEXT, provider TEXT, sources_json TEXT, steps_json TEXT, thinking TEXT,
+               feedback INTEGER, stopped INTEGER NOT NULL DEFAULT 0, elapsed_ms INTEGER, created_at INTEGER NOT NULL);
+             CREATE INDEX IF NOT EXISTS idx_conv_messages ON conv_messages(conversation_id, id);",
+        )?;
+        v = 6;
+        set_schema_version(c, v)?;
+    }
     Ok(())
 }
 

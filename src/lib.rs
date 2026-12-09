@@ -19,4 +19,6 @@ pub mod stats;
 pub mod summarizer;
 pub mod tz;
 pub mod citations;
+pub mod agent;
 pub mod cancel;
+pub mod conversations;

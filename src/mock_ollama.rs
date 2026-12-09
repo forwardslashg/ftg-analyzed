@@ -347,7 +347,11 @@ async fn mock_chat(b: Value, c: Arc<Counters>, opts: MockOptions, sem: Option<Ar
     tokio::spawn(async move {
         let _permit = permit;
         if pre > 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(pre)).await;
+            // Like Ollama: a closed connection stops the work at once.
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_millis(pre)) => {}
+                _ = tx.closed() => return,
+            }
         }
         let piece = |kind: &str, t: &str| {
             let mut m = json!({"role": "assistant", "content": ""});

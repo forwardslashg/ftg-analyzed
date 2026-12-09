@@ -513,3 +513,20 @@ async fn cloud_only_with_switch_master_and_opt_in() {
     let model: String = c.query_row("SELECT model FROM summaries WHERE level='day' LIMIT 1", [], |r| r.get(0)).unwrap();
     assert!(model.starts_with("cloud:featherless"), "{model}");
 }
+
+#[tokio::test]
+async fn summarizer_yields_to_a_local_smart_run() {
+    use discord_analyzer::agent::GpuGuard;
+    let (_d, cfg, db, counters) = with_mock().await;
+    import_paths(&db, &[fixtures().join("tiny.json")]);
+    let s = Summarizer::new(cfg.clone(), db.clone(), Default::default());
+    s.startup().unwrap();
+    s.smart_start();
+    let r = tokio::time::timeout(std::time::Duration::from_millis(800), s.run(true, None)).await;
+    assert!(r.is_err(), "holds while the smart model has the GPU");
+    assert_eq!(counters.chat.load(Ordering::SeqCst), 0);
+    s.smart_end();
+    let s2 = Summarizer::new(cfg.clone(), db.clone(), Default::default());
+    s2.startup().unwrap();
+    assert_eq!(s2.run(true, None).await.unwrap(), 9);
+}

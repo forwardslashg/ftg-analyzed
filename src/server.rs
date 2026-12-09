@@ -170,6 +170,11 @@ pub fn router(st: AppState) -> Router {
         .route("/stats", get(stats_h))
         .route("/stats/narrative", post(narrative))
         .route("/ask", post(ask_h))
+        .route("/ask/stream", post(ask_stream))
+        .route("/ask/cancel/{run}", post(ask_cancel))
+        .route("/conversations", get(conv_list))
+        .route("/conversations/{id}", get(conv_get).post(conv_rename).delete(conv_delete))
+        .route("/conversations/messages/{id}/feedback", post(conv_feedback))
         .route("/summaries", get(summaries))
         .route("/summaries/item", get(summary_item))
         .route("/summarizer/status", get(sum_status))
@@ -471,6 +476,198 @@ async fn narrative(State(s): State<AppState>, Js(r): Js<NarrativeReq>) -> R<Valu
 
 async fn ask_h(State(s): State<AppState>, Js(r): Js<AskRequest>) -> R<Value> {
     Ok(Json(json!(ask(&s.cfg(), &s.db, r).await?)))
+}
+
+/// Ask runs in progress, by run id, so the Stop button can cancel them.
+static ASK_RUNS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, crate::cancel::Cancel>>> = std::sync::LazyLock::new(Default::default);
+static ASK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Cancels the run when the response stream is dropped (client gone).
+struct CancelOnDrop(crate::cancel::Cancel);
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+/// Streamed Ask (Fast or Smart) as server-sent events: meta, plan, step,
+/// thinking, token, sources, warning, done, error. The question and the
+/// answer (also a stopped, partial one) are saved in the conversation.
+async fn ask_stream(State(s): State<AppState>, Js(req): Js<crate::agent::StreamRequest>) -> Result<Response, ApiError> {
+    use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
+    use crate::agent::{Event, Run};
+    use crate::conversations as conv;
+    let mut req = req;
+    if !req.regenerate && req.question.trim().is_empty() {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "Type a question first."));
+    }
+    if req.question.chars().count() > 4000 {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "The question is too long (4000 characters at most)."));
+    }
+    let mode = if req.mode.as_deref() == Some("smart") { "smart" } else { "fast" }.to_string();
+    req.mode = Some(mode.clone());
+    // Check the privacy gate before saving anything, so a refused cloud
+    // request is a plain HTTP error.
+    {
+        let c = s.db.conn()?;
+        let mut f = req.filters.clone();
+        privacy::gate(&s.cfg(), &c, req.provider.as_deref(), req.confirm_cloud, &mut f)?;
+    }
+    let db = s.db.clone();
+    let (q2, cid, regen, mode2) = (req.question.clone(), req.conversation_id, req.regenerate, mode.clone());
+    let (conv_id, question, history) = blocking(move || {
+        let c = db.conn()?;
+        let id = match cid {
+            Some(id) if conv::exists(&c, id)? => id,
+            Some(_) => anyhow::bail!("conversation not found"),
+            None => conv::create(&c, &conv::title_from(&q2), &mode2)?,
+        };
+        let question = if regen {
+            conv::pop_last_answer(&c, id)?.ok_or_else(|| anyhow::anyhow!("nothing to regenerate"))?
+        } else {
+            conv::add_user(&c, id, &q2, &mode2)?;
+            q2
+        };
+        let mut h = conv::history(&c, id)?;
+        // history() pairs answered questions only; the new question is not in it.
+        h.retain(|(q, _)| !q.is_empty());
+        Ok((id, question, h))
+    })
+    .await?;
+    req.question = question;
+    let run_id = format!("r{}-{}", crate::db::now_ms(), ASK_SEQ.fetch_add(1, Ordering::SeqCst));
+    let cancel = crate::cancel::Cancel::new();
+    ASK_RUNS.lock().unwrap().insert(run_id.clone(), cancel.clone());
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
+    let cfg = s.cfg();
+    let db = s.db.clone();
+    let summ = s.summ.clone();
+    let (rid, c2) = (run_id.clone(), cancel.clone());
+    tokio::spawn(async move {
+        let t0 = std::time::Instant::now();
+        let run = Run { cfg: &cfg, db: &db, cancel: c2.clone(), tx: tx.clone(), guard: &summ };
+        let r = run.go(&req, &history, Some(conv_id), &rid).await;
+        let (out, err) = match r {
+            Ok(o) => (o, None),
+            Err((e, o)) => {
+                if crate::agent::is_cancel(&e) {
+                    (Outcome2::stopped(o), None)
+                } else {
+                    (o, Some(crate::llm::secret::redact(&e.to_string(), &cfg.all_keys())))
+                }
+            }
+        };
+        let elapsed = t0.elapsed().as_millis() as u64;
+        let mut message_id = None;
+        if err.is_none() || !out.answer.is_empty() {
+            let c = db.conn();
+            if let Ok(c) = c {
+                message_id = conv::add_assistant(
+                    &c,
+                    conv_id,
+                    &out.answer,
+                    req.mode.as_deref().unwrap_or("fast"),
+                    &out.provider,
+                    &json!(out.sources),
+                    &json!(out.steps),
+                    &out.thinking,
+                    out.stopped,
+                    elapsed,
+                )
+                .ok();
+            }
+        }
+        match err {
+            Some(m) => {
+                let _ = tx.send(Event::Error { message: m });
+            }
+            None => {
+                let _ = tx.send(Event::Done { answer: out.answer, sources: out.sources, steps: out.steps, elapsed_ms: elapsed, message_id, stopped: out.stopped });
+            }
+        }
+        ASK_RUNS.lock().unwrap().remove(&rid);
+    });
+    let guard = CancelOnDrop(cancel);
+    let stream = futures_util::stream::unfold((rx, guard), |(mut rx, g)| async move {
+        let e = rx.recv().await?;
+        let name = match &e {
+            Event::Meta { .. } => "meta",
+            Event::Plan { .. } => "plan",
+            Event::Step { .. } => "step",
+            Event::Thinking { .. } => "thinking",
+            Event::Token { .. } => "token",
+            Event::Sources { .. } => "sources",
+            Event::Warning { .. } => "warning",
+            Event::Done { .. } => "done",
+            Event::Error { .. } => "error",
+        };
+        let ev = SseEvent::default().event(name).data(serde_json::to_string(&e).unwrap_or_default());
+        Some((Ok::<_, std::convert::Infallible>(ev), (rx, g)))
+    });
+    let mut resp = Sse::new(stream).keep_alive(KeepAlive::default()).into_response();
+    resp.headers_mut().insert("x-da-conversation", HeaderValue::from_str(&conv_id.to_string()).unwrap());
+    resp.headers_mut().insert("x-da-run", HeaderValue::from_str(&run_id).unwrap());
+    resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    Ok(resp)
+}
+
+struct Outcome2;
+impl Outcome2 {
+    fn stopped(mut o: crate::agent::Outcome) -> crate::agent::Outcome {
+        o.stopped = true;
+        o
+    }
+}
+
+async fn ask_cancel(Path(run): Path<String>) -> R<Value> {
+    let c = ASK_RUNS.lock().unwrap().get(&run).cloned();
+    match c {
+        Some(c) => {
+            c.cancel();
+            Ok(Json(json!({"cancelled": true})))
+        }
+        None => Ok(Json(json!({"cancelled": false}))),
+    }
+}
+
+async fn conv_list(State(s): State<AppState>) -> R<Value> {
+    let db = s.db.clone();
+    Ok(Json(json!({"conversations": blocking(move || crate::conversations::list(&db.conn()?)).await?})))
+}
+async fn conv_get(State(s): State<AppState>, Path(id): Path<i64>) -> R<Value> {
+    let db = s.db.clone();
+    let (exists, msgs) = blocking(move || {
+        let c = db.conn()?;
+        Ok((crate::conversations::exists(&c, id)?, crate::conversations::messages(&c, id)?))
+    })
+    .await?;
+    if !exists {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "conversation not found"));
+    }
+    Ok(Json(json!({"id": id, "messages": msgs})))
+}
+#[derive(Deserialize)]
+struct Rename {
+    title: String,
+}
+async fn conv_rename(State(s): State<AppState>, Path(id): Path<i64>, Js(b): Js<Rename>) -> R<Value> {
+    let db = s.db.clone();
+    let ok = blocking(move || crate::conversations::rename(&db.conn()?, id, &b.title)).await?;
+    Ok(Json(json!({"ok": ok})))
+}
+async fn conv_delete(State(s): State<AppState>, Path(id): Path<i64>) -> R<Value> {
+    let db = s.db.clone();
+    let ok = blocking(move || crate::conversations::delete(&db.conn()?, id)).await?;
+    Ok(Json(json!({"ok": ok})))
+}
+#[derive(Deserialize)]
+struct Feedback {
+    value: i64,
+}
+async fn conv_feedback(State(s): State<AppState>, Path(id): Path<i64>, Js(b): Js<Feedback>) -> R<Value> {
+    let db = s.db.clone();
+    let ok = blocking(move || crate::conversations::feedback(&db.conn()?, id, b.value)).await?;
+    Ok(Json(json!({"ok": ok})))
 }
 
 #[derive(Deserialize)]

@@ -645,6 +645,8 @@ pub struct Summarizer {
     /// Stop after the jobs in flight (Ctrl-C, shutdown).
     pub stop: Arc<AtomicBool>,
     pub embedding_active: Arc<AtomicBool>,
+    /// Local Smart Ask runs in progress; the summarizer yields to them.
+    pub smart_active: Arc<std::sync::atomic::AtomicUsize>,
     pub stats: Arc<SumStats>,
     cancel: Arc<Mutex<Cancel>>,
     slots: Arc<Mutex<Option<(usize, Arc<tokio::sync::Semaphore>)>>>,
@@ -658,6 +660,7 @@ impl Summarizer {
             status: Default::default(),
             stop: Default::default(),
             embedding_active,
+            smart_active: Default::default(),
             stats: Default::default(),
             cancel: Default::default(),
             slots: Default::default(),
@@ -1084,7 +1087,8 @@ impl Summarizer {
             }
             let paused = is_paused(&self.db.conn()?)?;
             self.status.lock().unwrap().paused = paused;
-            let yielding = self.cfg.summarizer.yield_to_embedding && self.embedding_active.load(Ordering::SeqCst);
+            let yielding = (self.cfg.summarizer.yield_to_embedding && self.embedding_active.load(Ordering::SeqCst))
+                || (self.cfg.ask.pause_summarizer_for_smart && self.smart_active.load(Ordering::SeqCst) > 0);
             let limit_hit = max_jobs.map(|m| claimed >= m).unwrap_or(false);
             if !paused && !yielding && !limit_hit {
                 while set.len() < self.concurrency() {
@@ -1152,5 +1156,20 @@ impl Summarizer {
         s.in_flight.clear();
         s.processed_this_run = done;
         Ok(done)
+    }
+}
+
+/// A local Smart Ask run needs the GPU: stop the summary requests in flight
+/// (their jobs go back to pending, finished pieces stay cached) and hold
+/// new ones until it ends.
+impl crate::agent::GpuGuard for Summarizer {
+    fn smart_start(&self) {
+        self.smart_active.fetch_add(1, Ordering::SeqCst);
+        if self.cfg.ask.pause_summarizer_for_smart && self.status.lock().map(|s| !s.in_flight.is_empty()).unwrap_or(false) {
+            self.cancel_in_flight();
+        }
+    }
+    fn smart_end(&self) {
+        self.smart_active.fetch_sub(1, Ordering::SeqCst);
     }
 }

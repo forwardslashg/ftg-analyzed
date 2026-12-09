@@ -20,6 +20,7 @@ pub struct Config {
     pub summarizer: SummarizerCfg,
     pub cloud: CloudCfg,
     pub media: MediaCfg,
+    pub ask: AskCfg,
     /// IANA timezone for day buckets, heatmaps and day/week/month summaries
     /// (default "America/Chicago"; can be changed in Settings).
     pub timezone: Option<String>,
@@ -159,6 +160,41 @@ pub struct ProviderCfg {
     pub api_key_env: String,
 }
 
+/// Ask (Q&A). Fast mode = one hybrid retrieval answered by the chat model.
+/// Smart mode = an agent loop (search, summaries, stats, context) with a
+/// bigger thinking model.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct AskCfg {
+    /// Local model for Smart mode. qwen3.5:9b (Q4_K_M) needs ~6.6 GB of
+    /// weights + KV cache, so on an 8 GB GPU the chat model is unloaded first.
+    pub smart_model: String,
+    /// Context for Smart mode; 8192 keeps the 9b inside 8 GB. Env DA_SMART_NUM_CTX.
+    pub smart_num_ctx: u32,
+    pub smart_think: bool,
+    /// Tool steps before Smart mode must answer.
+    pub smart_max_steps: usize,
+    /// Unload the chat/summary model (keep_alive 0) before a local Smart run.
+    pub unload_chat_model_for_smart: bool,
+    /// Stop the summarizer's requests while a local Smart run uses the GPU.
+    pub pause_summarizer_for_smart: bool,
+    /// Sources retrieved in Fast mode.
+    pub fast_k: usize,
+}
+impl Default for AskCfg {
+    fn default() -> Self {
+        Self {
+            smart_model: "qwen3.5:9b".into(),
+            smart_num_ctx: 8192,
+            smart_think: true,
+            smart_max_steps: 8,
+            unload_chat_model_for_smart: true,
+            pause_summarizer_for_smart: true,
+            fast_k: 10,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct MediaCfg {
@@ -178,6 +214,7 @@ impl Default for Config {
             summarizer: SummarizerCfg::default(),
             cloud: CloudCfg::default(),
             media: MediaCfg::default(),
+            ask: AskCfg::default(),
             timezone: None,
             tz_offset_minutes: None,
         }
@@ -356,6 +393,9 @@ impl Config {
         if let Ok(v) = std::env::var("DA_DATA_DIR") { cfg.data_dir = v.into(); }
         if let Ok(v) = std::env::var("DA_BIND") { cfg.server.bind = v; }
         if let Some(n) = std::env::var("DA_EMBED_MAX_CHARS").ok().and_then(|v| v.trim().parse::<usize>().ok()) { cfg.embedding.max_input_chars = n.max(16); }
+        if let Ok(m) = std::env::var("DA_SMART_MODEL") { if !m.trim().is_empty() { cfg.ask.smart_model = m.trim().to_string(); } }
+        if let Some(n) = std::env::var("DA_SMART_NUM_CTX").ok().and_then(|v| v.trim().parse::<u32>().ok()) { cfg.ask.smart_num_ctx = n; }
+        if let Some(n) = std::env::var("DA_SUMMARIZER_CONCURRENCY").ok().and_then(|v| v.trim().parse::<usize>().ok()) { cfg.summarizer.concurrency = n; }
         if let Some(n) = std::env::var("DA_EMBED_INDEX_WAIT_SECS").ok().and_then(|v| v.trim().parse::<u64>().ok()) { cfg.embedding.index_wait_secs = n; }
         if let Some(n) = std::env::var("DA_EMBED_CONTEXT_TOKENS").ok().and_then(|v| v.trim().parse::<usize>().ok()) { cfg.embedding.context_tokens = n.max(16); }
         Ok(cfg)
