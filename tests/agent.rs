@@ -124,6 +124,7 @@ async fn smart_mode_runs_tools_streams_thinking_and_cites() {
     let meta = &ev[0].1;
     assert_eq!(meta["mode"], "smart");
     assert_eq!(meta["model"], "qwen3.5:9b");
+    assert_eq!(meta["provider"], "local:qwen3.5:9b", "the label names the smart model");
     assert_eq!(of(&ev, "plan").len(), 1);
     let steps: Vec<&Value> = of(&ev, "step").into_iter().filter(|s| s["step"]["done"] == true).collect();
     let actions: Vec<&str> = steps.iter().map(|s| s["step"]["action"].as_str().unwrap()).collect();
@@ -146,6 +147,7 @@ async fn smart_mode_runs_tools_streams_thinking_and_cites() {
         .unwrap();
     assert!(steps_json.contains("\"context\""));
     assert!(thinking.contains("Mock thinking"));
+    assert!(thinking.contains("\n\n"), "steps' thinking is separated");
 }
 
 #[tokio::test]

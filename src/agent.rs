@@ -541,6 +541,9 @@ impl Run<'_> {
         ];
         let mut planned = false;
         for n in 1..=max_steps {
+            if !partial.thinking.trim().is_empty() {
+                emit(&self.tx, Event::Thinking { text: "\n\n".into() });
+            }
             let tx2 = self.tx.clone();
             let mut on = move |e: StreamEv<'_>| {
                 if let StreamEv::Thinking(t) = e {
@@ -552,8 +555,13 @@ impl Run<'_> {
             if r.thinking.is_empty() && !t2.is_empty() {
                 emit(&self.tx, Event::Thinking { text: t2.clone() });
             }
-            partial.thinking.push_str(if r.thinking.is_empty() { &t2 } else { &r.thinking });
-            partial.thinking.push('\n');
+            let t = if r.thinking.is_empty() { &t2 } else { &r.thinking };
+            if !t.trim().is_empty() {
+                if !partial.thinking.is_empty() {
+                    partial.thinking.push_str("\n\n");
+                }
+                partial.thinking.push_str(t.trim());
+            }
             let v = crate::summarizer::parse_lenient(&content).unwrap_or_else(|| json!({"thought": "", "action": "answer", "args": {}}));
             let thought = v.get("thought").and_then(|t| t.as_str()).unwrap_or("").trim().to_string();
             let action = v.get("action").and_then(|t| t.as_str()).unwrap_or("answer").trim().to_lowercase();
@@ -596,7 +604,12 @@ impl Run<'_> {
         emit(&self.tx, Event::Step { step: step.clone() });
         let ans_opts = ChatOpts { num_predict: Some(2000), ..opts };
         let (a, t) = stream_answer(prov, &ans_opts, &self.cancel, &self.tx, &req.question, history, &ctx.blocks).await?;
-        partial.thinking.push_str(&t);
+        if !t.trim().is_empty() {
+            if !partial.thinking.is_empty() {
+                partial.thinking.push_str("\n\n");
+            }
+            partial.thinking.push_str(t.trim());
+        }
         partial.answer = clamp_citations(&a, ctx.sources.len());
         let step = Step { done: true, result: format!("{} sources", ctx.sources.len()), ..step };
         emit(&self.tx, Event::Step { step: step.clone() });
@@ -615,7 +628,9 @@ impl Run<'_> {
             (Provider::Ollama(o), false) => o.chat_model.clone(),
             (Provider::Cloud(c), _) => c.model.clone(),
         };
-        emit(&self.tx, Event::Meta { mode: if smart { "smart" } else { "fast" }.into(), provider: prov.label(), left_machine: !prov.is_local(), model, conversation_id: conv, run_id: run_id.to_string() });
+        // The label names the model that actually answers (the smart model in Smart mode).
+        let label = if smart && prov.is_local() { format!("local:{}", self.cfg.ask.smart_model) } else { prov.label() };
+        emit(&self.tx, Event::Meta { mode: if smart { "smart" } else { "fast" }.into(), provider: label.clone(), left_machine: !prov.is_local(), model, conversation_id: conv, run_id: run_id.to_string() });
         if !smart {
             return self.fast(req, history, filters, &prov).await.map_err(|e| (e, Outcome { provider: prov.label(), ..Default::default() }));
         }
@@ -632,7 +647,7 @@ impl Run<'_> {
                 }
             }
         }
-        let mut partial = Outcome { provider: prov.label(), ..Default::default() };
+        let mut partial = Outcome { provider: label, ..Default::default() };
         let r = self.smart(req, history, filters, &prov, &mut partial).await;
         if local {
             self.guard.smart_end();
