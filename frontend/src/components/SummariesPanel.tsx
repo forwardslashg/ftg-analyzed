@@ -1,4 +1,9 @@
 import { useEffect, useState } from "react";
+
+export function retryFailedText(n: number, paused: boolean): string {
+  const base = `${n} failed ${n === 1 ? "job" : "jobs"} re-queued`;
+  return paused ? `${base}; the summarizer is paused, resume to run them` : base;
+}
 import { ArrowUp, ChevronsUp, CirclePause, CirclePlay, ListOrdered, RotateCcw, Pause, Play, RefreshCw, Square } from "lucide-react";
 import { api, fmtDayHeader, fmtDiscord, type QueueRow, type SumData } from "../api";
 import { Markdown } from "../markdown";
@@ -104,6 +109,8 @@ export function SummariesPanel({ channelId, guildId, open, onJump }: { channelId
   const [sel, setSel] = useState<{ channel: string; level: string; period: string } | null>(null);
   const [item, setItem] = useState<{ content: string; data?: SumData | null; model?: string } | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
+  // "Retry failed" result: cleared when the queue has drained, or after 8 s.
+  const [retryMsg, setRetryMsg] = useState<{ text: string } | null>(null);
   const refresh = () => {
     api.summaries({ channel: channelId, guild: channelId ? undefined : guildId, level }).then(setItems).catch(() => setItems([]));
     api.sumStatus().then(setStatus).catch(() => {});
@@ -118,6 +125,14 @@ export function SummariesPanel({ channelId, guildId, open, onJump }: { channelId
   const c = status?.status?.counts ?? {};
   const tot = (st: string) => Object.entries(c).filter(([k]) => k.endsWith(`:${st}`)).reduce((a, [, v]) => a + (v as number), 0);
   const done = tot("done"), all = Object.values(c).reduce((a: number, v) => a + (v as number), 0) as number;
+  useEffect(() => {
+    if (!retryMsg || !status) return;
+    const left = tot("pending") + tot("running");
+    if (left === 0) { setRetryMsg(null); return; }
+    const t = setTimeout(() => setRetryMsg(null), 8000);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [retryMsg, status]);
   const paused = !!status?.status?.paused;
   const running = (status?.status?.in_flight?.length ?? 0) > 0;
   const queue: QueueRow[] = status?.queue ?? [];
@@ -142,13 +157,14 @@ export function SummariesPanel({ channelId, guildId, open, onJump }: { channelId
             <button type="button" disabled={!running} title="Stop the requests in flight now and pause" onClick={() => act(api.sumCancel(), "Stopped. Finished pieces are kept; resume to continue.")}><Square {...I} />Cancel</button>
             <button type="button" title="Queue every chat, most recent first" onClick={() => act(api.sumQueueAll(), "Every chat is queued")}><ListOrdered {...I} />Summarize all</button>
             {tot("error") > 0 && (
-              <button type="button" title="Re-queue jobs that ended in error (attempts reset; loop escalation kept)" onClick={() => act(api.sumRetryFailed().then((r) => setMsg(`${r.requeued} failed ${r.requeued === 1 ? "job" : "jobs"} re-queued`)))}>
+              <button type="button" title="Re-queue jobs that ended in error (attempts reset; loop escalation kept)" onClick={() => act(api.sumRetryFailed().then((r) => setRetryMsg({ text: retryFailedText(r.requeued, !!r.paused) })))}>
                 <RotateCcw {...I} />Retry failed ({tot("error")})
               </button>
             )}
             <button type="button" className="icon-btn" title="Refresh" aria-label="Refresh" onClick={() => act(api.sumPlan())}><RefreshCw {...I} /></button>
           </div>
           {msg && <div className="faint small">{msg}</div>}
+          {retryMsg && <div className="faint small" data-testid="retry-msg">{retryMsg.text}</div>}
           <Queue rows={queue} onChange={refresh} />
         </div>
         <div className="row tabs-small">

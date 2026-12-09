@@ -114,7 +114,7 @@ If it shows a CPU/GPU split, the model doesn't fit in VRAM:
 | `summarize --cancel` | stops the model requests in flight now (also inside a running `serve`) and pauses; `--resume` continues |
 | `summarize --all` / `--queue` / `--prioritize <id,id>` | queues every chat (most recent first), prints the queue with progress and ETA, or moves chats to the front. Same as the queue in the Summaries tab |
 | `summarize --upgrade` | re-queues summaries written before the structured format (nothing is redone unless you run this or press the button in the Summaries tab) |
-| `summarize --retry-failed` | "Retry failed": summary jobs that ended in `error` go back to pending with attempts reset. A stored loop escalation is kept, so the retries start with the escalated settings. Running jobs are not touched. Same as the "Retry failed" button in the Summaries tab (`POST /api/summarizer/retry-failed`) |
+| `summarize --retry-failed` | "Retry failed": summary jobs that ended in `error` go back to pending with attempts reset. A stored loop escalation is kept, so the retries start with the escalated settings. Running jobs are not touched. It does not unpause a paused summarizer; if it is paused, the message says so ("… the summarizer is paused, resume to run them"). Same as the "Retry failed" button in the Summaries tab (`POST /api/summarizer/retry-failed`) |
 | `status` | counts, embedding progress, summary job states |
 | `delete-chat <channel_id>` | removes a chat everywhere: Qdrant (both collections), SQLite, FTS, chunks, summaries and their files, jobs, import records and the cloud opt-in; then VACUUMs |
 | `bench-embed [--sample 5000]` | measures embedding throughput and projects the time for the full run |
@@ -377,10 +377,12 @@ scripts/gen-large-fixture.sh 60 /tmp/da-big
 
 Sometimes qwen loops and Ollama answers HTTP 500 `prediction aborted, token repeat limit reached`. The summarizer detects this error and changes the request on each retry of that job instead of resending the same one:
 
-- **Attempt 2:** `repeat_penalty` = `loop_repeat_penalty` (1.2), temperature 0.2 + `loop_temperature_boost` (0.2), capped at `loop_temperature_max` (0.8), and `num_predict` = `loop_num_predict` (900).
-- **Attempt 3 and later:** also smaller input pieces: this job's `max_input_chars` is divided by `loop_split_divisor` (2) per level (level 2 halves it, level 3 quarters it, never below 1000). The pieces are summarized separately and merged (map/reduce).
+The level goes up by one for each repeat-limit failure of that job (it is not tied to the attempt number):
 
-Every normal summary request also sends `num_predict` = `max_output_tokens` (900), so a loop can't generate forever. Each escalation is logged as a WARN naming the level and the settings used. The level is stored per job (`summary_jobs.escalation`, schema v11, added automatically), so after "Retry failed" (which resets attempts) the job's retries start escalated. Other errors don't escalate.
+- **Level 1** (after one repeat-limit failure): `repeat_penalty` = `loop_repeat_penalty` (1.2), temperature 0.2 + `loop_temperature_boost` (0.2), capped at `loop_temperature_max` (0.8), and `num_predict` = `loop_num_predict` (900).
+- **Level 2 and later** (after two or more repeat-limit failures): also smaller input pieces: this job's `max_input_chars` is divided by `loop_split_divisor` (2) per level (level 2 halves it, level 3 quarters it, never below 1000). The pieces are summarized separately and merged (map/reduce).
+
+Every normal summary request also sends `num_predict` = `max_output_tokens` (900), so a loop can't generate forever. Each escalation is logged as a WARN naming the level and the settings used. The level is stored per job (`summary_jobs.escalation`, schema v11, added automatically), so after "Retry failed" (which resets attempts) the job's retries start escalated. Other errors (timeouts, `model runner has unexpectedly stopped`, …) retry with the normal request and leave the level unchanged; a job that escalated earlier because of a repeat-limit error keeps that level.
 
 To reproduce with mock-ollama (synthetic data only), see `tests/loop_escalation.rs`: the mock returns that exact 500 for inputs containing `DA_MOCK_REPEAT_LIMIT_MARKER`, unless `options.repeat_penalty` is above `DA_MOCK_REPEAT_LIMIT_PENALTY_ABOVE` or the input is shorter than `DA_MOCK_REPEAT_LIMIT_BELOW_CHARS`.
 

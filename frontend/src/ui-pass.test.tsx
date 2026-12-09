@@ -91,3 +91,10 @@ it("notable quotes render mentions as @names", async () => {
   await waitFor(() => expect(screen.getByText("@basil")).toBeTruthy());
   expect(screen.queryByText(/<@10000000000000004>/)).toBeNull();
 });
+
+import { retryFailedText } from "./components/SummariesPanel";
+
+it("Retry failed says when the summarizer is paused", () => {
+  expect(retryFailedText(2, false)).toBe("2 failed jobs re-queued");
+  expect(retryFailedText(1, true)).toBe("1 failed job re-queued; the summarizer is paused, resume to run them");
+});

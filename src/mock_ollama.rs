@@ -84,6 +84,10 @@ pub struct MockOptions {
     pub repeat_limit_marker: Option<String>,
     pub repeat_limit_penalty_above: f64,
     pub repeat_limit_below_chars: usize,
+    /// Answer every summary request (/api/chat with the summary schema) with
+    /// HTTP 500 and this error text (a non-repeat error such as "model runner
+    /// has unexpectedly stopped"). Env: DA_MOCK_SUMMARY_ERROR.
+    pub summary_error: Option<String>,
 }
 
 fn env_num(k: &str) -> Option<f64> {
@@ -106,6 +110,7 @@ impl Default for MockOptions {
             repeat_limit_marker: None,
             repeat_limit_penalty_above: f64::INFINITY,
             repeat_limit_below_chars: 0,
+            summary_error: None,
         }
     }
 }
@@ -126,6 +131,7 @@ impl MockOptions {
             repeat_limit_marker: std::env::var("DA_MOCK_REPEAT_LIMIT_MARKER").ok().filter(|v| !v.is_empty()),
             repeat_limit_penalty_above: env_num("DA_MOCK_REPEAT_LIMIT_PENALTY_ABOVE").unwrap_or(f64::INFINITY),
             repeat_limit_below_chars: env_num("DA_MOCK_REPEAT_LIMIT_BELOW_CHARS").unwrap_or(0.0) as usize,
+            summary_error: std::env::var("DA_MOCK_SUMMARY_ERROR").ok().filter(|v| !v.is_empty()),
         }
     }
 }
@@ -324,6 +330,9 @@ async fn mock_chat(b: Value, c: Arc<Counters>, opts: MockOptions, sem: Option<Ar
         }
     }
     let schema_has = |k: &str| b.pointer(&format!("/format/properties/{k}")).is_some();
+    if let (Some(e), true) = (&opts.summary_error, schema_has("topics")) {
+        return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))).into_response();
+    }
     let think = b.get("think") == Some(&Value::Bool(true));
     let content: String = if schema_has("action") {
         c.agent_steps.fetch_add(1, Ordering::SeqCst);

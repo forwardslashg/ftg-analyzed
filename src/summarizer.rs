@@ -59,10 +59,11 @@ pub fn is_repeat_limit(e: &anyhow::Error) -> bool {
     m.contains("repeat limit") || (m.contains("prediction aborted") && m.contains("repeat"))
 }
 
-/// Escalation for a job: at least what it carried, and one step per earlier
-/// attempt of this run.
-pub fn escalation_for(attempts: i64, carried: i64) -> i64 {
-    (attempts - 1).max(carried).max(0)
+/// Escalation for a job: only what repeat-limit errors stored on it
+/// (`summary_jobs.escalation`). Attempts that failed for other reasons
+/// (timeouts, "model runner has unexpectedly stopped") do not escalate.
+pub fn escalation_for(_attempts: i64, carried: i64) -> i64 {
+    carried.max(0)
 }
 
 /// max_input_chars for this job: from escalation 2 on, divided by

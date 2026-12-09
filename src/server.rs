@@ -932,7 +932,12 @@ async fn sum_upgrade(State(s): State<AppState>) -> R<Value> {
 /// escalation kept. Running jobs are not touched.
 async fn sum_retry_failed(State(s): State<AppState>) -> R<Value> {
     let db = s.db.clone();
-    Ok(Json(json!({"requeued": blocking(move || summarizer::retry_failed(&db.conn()?)).await?})))
+    let (n, paused) = blocking(move || {
+        let c = db.conn()?;
+        Ok((summarizer::retry_failed(&c)?, summarizer::is_paused(&c)?))
+    })
+    .await?;
+    Ok(Json(json!({"requeued": n, "paused": paused})))
 }
 async fn sum_plan(State(s): State<AppState>) -> R<Value> {
     let db = s.db.clone();

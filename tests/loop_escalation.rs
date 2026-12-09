@@ -190,3 +190,75 @@ fn migration_v11_backfills_escalation_for_old_repeat_limit_errors() {
     assert_eq!(e("700"), 2, "old repeat-limit error starts split+sampling");
     assert_eq!(e("701"), 0, "other errors don't escalate");
 }
+
+const RUNNER: &str = "model runner has unexpectedly stopped";
+
+fn summary_bodies(c: &mock_ollama::Counters) -> Vec<Value> {
+    bodies(c).into_iter().filter(|b| b.pointer("/format/properties/topics").is_some()).collect()
+}
+
+fn has_penalty(b: &Value) -> bool {
+    b.pointer("/options/repeat_penalty").is_some()
+}
+
+#[tokio::test]
+async fn non_repeat_errors_do_not_escalate() {
+    let (_d, cfg, db, ctr) = rig(MockOptions { summary_error: Some(RUNNER.into()), ..Default::default() }).await;
+    plant_day(&db, "704", 60, false);
+    let s = Summarizer::new(cfg.clone(), db.clone(), Default::default());
+    s.startup().unwrap();
+    s.run(true, None).await.unwrap();
+    let (st, attempts, esc) = day_status(&db, "704");
+    assert_eq!((st.as_str(), attempts, esc), ("error", 3, 0), "three attempts, no escalation");
+    let bs = summary_bodies(&ctr);
+    assert!(bs.len() >= 3, "{}", bs.len());
+    assert!(bs.iter().all(|b| !has_penalty(b)), "every attempt is the normal request");
+    assert!(bs.iter().all(|b| !b.to_string().contains("part ")), "no split");
+}
+
+#[tokio::test]
+async fn mixed_sequence_keeps_the_level_from_repeat_limit_errors_only() {
+    // Job already escalated to 1 by an earlier repeat-limit error. Now the
+    // runner crashes (non-repeat): level stays 1, the request keeps the
+    // level-1 sampling, and nothing is split.
+    let (_d, cfg, db, ctr) = rig(MockOptions { summary_error: Some(RUNNER.into()), ..Default::default() }).await;
+    plant_day(&db, "705", 60, false);
+    let s = Summarizer::new(cfg.clone(), db.clone(), Default::default());
+    s.startup().unwrap();
+    db.conn().unwrap().execute("UPDATE summary_jobs SET escalation=1 WHERE channel_id='705'", []).unwrap();
+    s.run(true, None).await.unwrap();
+    let (st, attempts, esc) = day_status(&db, "705");
+    assert_eq!((st.as_str(), attempts, esc), ("error", 3, 1), "non-repeat failures keep the stored level");
+    let bs = summary_bodies(&ctr);
+    assert!(bs.iter().all(|b| (penalty(b) - 1.2).abs() < 1e-6), "level 1 sampling kept");
+    assert!(bs.iter().all(|b| !b.to_string().contains("part ")), "no split at level 1");
+
+    // A repeat-limit error then raises it.
+    let (_d2, cfg2, db2, _c2) = rig(MockOptions { repeat_limit_marker: Some(MARK.into()), ..Default::default() }).await;
+    plant_day(&db2, "706", 60, true);
+    let s2 = Summarizer::new(cfg2.clone(), db2.clone(), Default::default());
+    s2.startup().unwrap();
+    db2.conn().unwrap().execute("UPDATE summary_jobs SET escalation=1 WHERE channel_id='706'", []).unwrap();
+    s2.run(true, Some(1)).await.unwrap();
+    let (_, _, esc2) = day_status(&db2, "706");
+    assert_eq!(esc2, 2, "a repeat-limit error raises the level by one");
+}
+
+#[tokio::test]
+async fn retry_failed_reports_paused() {
+    let (_d, mut cfg, db, _c) = rig(MockOptions::default()).await;
+    plant_day(&db, "707", 10, false);
+    summarizer::plan(&mut db.conn().unwrap(), discord_analyzer::tz::TzSpec::Fixed(0)).unwrap();
+    db.conn().unwrap().execute("UPDATE summary_jobs SET status='error', attempts=3", []).unwrap();
+    summarizer::set_paused(&db.conn().unwrap(), true).unwrap();
+    cfg.server.frontend_dir = std::env::temp_dir();
+    let embed = discord_analyzer::embed::EmbedHandle::default();
+    let st = server::AppState { base: Arc::new(cfg.clone()), db: db.clone(), summ: Summarizer::new(cfg.clone(), db.clone(), embed.active.clone()), embed };
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, server::router(st)).await.unwrap() });
+    let r: Value = reqwest::Client::new().post(format!("{base}/api/summarizer/retry-failed")).header("x-da-client", "1").json(&serde_json::json!({})).send().await.unwrap().json().await.unwrap();
+    assert_eq!(r["paused"], true, "{r}");
+    assert!(r["requeued"].as_i64().unwrap() >= 1);
+    assert!(summarizer::is_paused(&db.conn().unwrap()).unwrap(), "still paused");
+}
