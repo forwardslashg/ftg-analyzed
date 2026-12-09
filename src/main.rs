@@ -243,6 +243,12 @@ async fn main() -> Result<()> {
                 }
                 return Ok(());
             }
+            if upgrade || all || !prioritize.is_empty() {
+                // Only the queue changed; a running `serve` picks it up. Run
+                // `summarize` without flags to work through it in the foreground.
+                println!("queue updated; `serve` works through it, or run `summarize` (no flags) to do it in the foreground");
+                return Ok(());
+            }
             let s = Summarizer::new(cfg.clone(), db.clone(), Default::default());
             let (rec, p) = s.startup()?;
             println!("re-queued {rec} interrupted jobs; planned {} days, {} weeks, {} months", p.day_jobs, p.week_jobs, p.month_jobs);
@@ -287,7 +293,7 @@ async fn main() -> Result<()> {
         }
         Cmd::Serve => server::serve(cfg).await?,
         Cmd::Models => {
-            let mut m = vec![cfg.ollama.chat_model.clone(), cfg.ollama.embed_model.clone(), cfg.summarizer_model()];
+            let mut m = vec![cfg.ollama.chat_model.clone(), cfg.ollama.embed_model.clone(), cfg.summarizer_model(), cfg.ask.smart_model.clone()];
             m.dedup();
             m.sort();
             m.dedup();
