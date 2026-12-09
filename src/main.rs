@@ -230,7 +230,7 @@ async fn main() -> Result<()> {
                 if discord_analyzer::summarizer::is_paused(&c)? {
                     println!("{n} failed {} re-queued; the summarizer is paused, resume to run them", if n == 1 { "job" } else { "jobs" });
                 } else {
-                    println!("re-queued {n} failed summary jobs (attempts reset; stored loop escalation kept)");
+                    println!("re-queued {n} failed summary {} (attempts reset; stored loop escalation kept)", if n == 1 { "job" } else { "jobs" });
                 }
             }
             if upgrade {

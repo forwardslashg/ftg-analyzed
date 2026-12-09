@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SearchPanel } from "./components/SearchPanel";
 import { readableOn } from "./components/MessageList";
 import type { Turn } from "./components/AskPanel";
@@ -97,4 +97,60 @@ import { retryFailedText } from "./components/SummariesPanel";
 it("Retry failed says when the summarizer is paused", () => {
   expect(retryFailedText(2, false)).toBe("2 failed jobs re-queued");
   expect(retryFailedText(1, true)).toBe("1 failed job re-queued; the summarizer is paused, resume to run them");
+});
+
+import { SummariesPanel } from "./components/SummariesPanel";
+
+describe("Retry failed message", () => {
+  function stub(state: { pending: number; paused: boolean; requeued: number }) {
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      const u = new URL(url, "http://x");
+      let body: any = [];
+      if (u.pathname === "/api/summarizer/status") {
+        body = { status: { counts: { "day:pending": state.pending, "day:error": state.pending ? 0 : 1 }, paused: state.paused }, queue: [] };
+      } else if (u.pathname === "/api/summarizer/retry-failed") {
+        state.pending += state.requeued;
+        body = { requeued: state.requeued, paused: state.paused };
+      } else if (u.pathname === "/api/summaries") body = [];
+      return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+    }));
+  }
+  const flush = async () => { await act(async () => { await vi.advanceTimersByTimeAsync(0); }); };
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  for (const paused of [false, true]) {
+    it(`shows after retry, survives the stale status, clears after drain (${paused ? "paused" : "running"})`, async () => {
+      const state = { pending: 0, paused, requeued: 2 };
+      stub(state);
+      render(<SummariesPanel />);
+      await flush();
+      fireEvent.click(screen.getByRole("button", { name: /Retry failed/ }));
+      await flush();
+      const line = () => screen.queryByTestId("retry-msg");
+      expect(line()?.textContent).toBe(paused ? "2 failed jobs re-queued; the summarizer is paused, resume to run them" : "2 failed jobs re-queued");
+      // Stale poll result (0 pending) arriving after the click must not clear it.
+      await act(async () => { await vi.advanceTimersByTimeAsync(4000); });
+      expect(line()).toBeTruthy();
+      // Drained later.
+      state.pending = 0;
+      await act(async () => { await vi.advanceTimersByTimeAsync(4000); });
+      expect(line()).toBeNull();
+    });
+
+    it(`clears after 8 s even while polls keep arriving and jobs stay pending (${paused ? "paused" : "running"})`, async () => {
+      const state = { pending: 0, paused, requeued: 3 };
+      stub(state);
+      render(<SummariesPanel />);
+      await flush();
+      fireEvent.click(screen.getByRole("button", { name: /Retry failed/ }));
+      await flush();
+      expect(screen.queryByTestId("retry-msg")).toBeTruthy();
+      await act(async () => { await vi.advanceTimersByTimeAsync(4000); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(3900); });
+      expect(screen.queryByTestId("retry-msg")).toBeTruthy();
+      await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+      expect(screen.queryByTestId("retry-msg")).toBeNull();
+    });
+  }
 });

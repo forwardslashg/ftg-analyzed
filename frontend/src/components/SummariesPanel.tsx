@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 export function retryFailedText(n: number, paused: boolean): string {
   const base = `${n} failed ${n === 1 ? "job" : "jobs"} re-queued`;
@@ -110,13 +110,17 @@ export function SummariesPanel({ channelId, guildId, open, onJump }: { channelId
   const [item, setItem] = useState<{ content: string; data?: SumData | null; model?: string } | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
   // "Retry failed" result: cleared when the queue has drained, or after 8 s.
-  const [retryMsg, setRetryMsg] = useState<{ text: string } | null>(null);
+  const [retryMsg, setRetryMsg] = useState<{ text: string; seq: number; seenPending: boolean; id: number } | null>(null);
+  // Counts completed status fetches, so the drain check ignores statuses
+  // fetched before "Retry failed".
+  const statusSeqRef = useRef(0);
+  const retryId = useRef(0);
   const refresh = () => {
     api.summaries({ channel: channelId, guild: channelId ? undefined : guildId, level }).then(setItems).catch(() => setItems([]));
-    api.sumStatus().then(setStatus).catch(() => {});
+    api.sumStatus().then((st) => { statusSeqRef.current += 1; setStatus(st); }).catch(() => {});
   };
   useEffect(refresh, [channelId, guildId, level]);
-  useEffect(() => { const t = setInterval(() => api.sumStatus().then(setStatus).catch(() => {}), 4000); return () => clearInterval(t); }, []);
+  useEffect(() => { const t = setInterval(() => api.sumStatus().then((st) => { statusSeqRef.current += 1; setStatus(st); }).catch(() => {}), 4000); return () => clearInterval(t); }, []);
   useEffect(() => { if (open && channelId) { setLevel(open.level); setSel({ channel: channelId, level: open.level, period: open.period }); } }, [open?.n, open?.period, channelId]);
   useEffect(() => {
     if (!sel) return;
@@ -125,12 +129,24 @@ export function SummariesPanel({ channelId, guildId, open, onJump }: { channelId
   const c = status?.status?.counts ?? {};
   const tot = (st: string) => Object.entries(c).filter(([k]) => k.endsWith(`:${st}`)).reduce((a, [, v]) => a + (v as number), 0);
   const done = tot("done"), all = Object.values(c).reduce((a: number, v) => a + (v as number), 0) as number;
+  // 8 s timer, started once per message (not restarted by status polls).
   useEffect(() => {
-    if (!retryMsg || !status) return;
-    const left = tot("pending") + tot("running");
-    if (left === 0) { setRetryMsg(null); return; }
+    if (!retryMsg) return;
     const t = setTimeout(() => setRetryMsg(null), 8000);
     return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [retryMsg?.id]);
+  // Drain: clear only after a fresh status (fetched after the retry) showed
+  // pending/running jobs and a later one shows none. Jobs that finish before
+  // any poll shows them pending are covered by the timer above.
+  useEffect(() => {
+    if (!retryMsg || !status || statusSeqRef.current <= retryMsg.seq) return;
+    const left = tot("pending") + tot("running");
+    if (left > 0) {
+      if (!retryMsg.seenPending) setRetryMsg({ ...retryMsg, seenPending: true });
+    } else if (retryMsg.seenPending) {
+      setRetryMsg(null);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [retryMsg, status]);
   const paused = !!status?.status?.paused;
@@ -157,7 +173,7 @@ export function SummariesPanel({ channelId, guildId, open, onJump }: { channelId
             <button type="button" disabled={!running} title="Stop the requests in flight now and pause" onClick={() => act(api.sumCancel(), "Stopped. Finished pieces are kept; resume to continue.")}><Square {...I} />Cancel</button>
             <button type="button" title="Queue every chat, most recent first" onClick={() => act(api.sumQueueAll(), "Every chat is queued")}><ListOrdered {...I} />Summarize all</button>
             {tot("error") > 0 && (
-              <button type="button" title="Re-queue jobs that ended in error (attempts reset; loop escalation kept)" onClick={() => act(api.sumRetryFailed().then((r) => setRetryMsg({ text: retryFailedText(r.requeued, !!r.paused) })))}>
+              <button type="button" title="Re-queue jobs that ended in error (attempts reset; loop escalation kept)" onClick={() => act(api.sumRetryFailed().then((r) => setRetryMsg({ text: retryFailedText(r.requeued, !!r.paused), seq: statusSeqRef.current, seenPending: false, id: ++retryId.current })))}>
                 <RotateCcw {...I} />Retry failed ({tot("error")})
               </button>
             )}
