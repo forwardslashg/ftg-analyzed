@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ./run.sh [serve|import <paths..>|embed [--rebuild] [--retry-skipped]|summarize [--pause|--resume|--plan-only|--cancel|--queue|--all|--upgrade|--prioritize ids]|status|
+# ./run.sh [serve|import <paths..>|embed [--rebuild] [--retry-skipped]|summarize [--pause|--resume|--plan-only|--cancel|--queue|--all|--upgrade|--retry-failed|--prioritize ids]|status|
 #           delete-chat <channel_id>|bench-embed [--sample N]|gen-fixture ...|mock-serve|qdrant|stop|prune [--yes]]
 set -euo pipefail
 umask 077   # data, logs and summaries are private (700/600)
@@ -57,7 +57,7 @@ case "$CMD" in
   serve) ensure_qdrant; ensure_ollama; exec "$BIN" serve "$@" ;;
   import) [ $# -gt 0 ] || { echo "usage: ./run.sh import /path/to/exports [more paths] [--force]"; exit 1; }; exec "$BIN" import "$@" ;;
   embed) ensure_qdrant; ensure_ollama; exec "$BIN" embed "$@" ;;
-  summarize) if [[ " $* " =~ \ --(pause|resume|plan-only|rebuild-tz|cancel|queue|all|upgrade|prioritize)[\ =] ]]; then exec "$BIN" summarize "$@"; fi
+  summarize) if [[ " $* " =~ \ --(pause|resume|plan-only|rebuild-tz|cancel|queue|all|upgrade|retry-failed|prioritize)[\ =] ]]; then exec "$BIN" summarize "$@"; fi
              ensure_ollama; exec "$BIN" summarize "$@" ;;
   bench-embed) ensure_ollama; exec "$BIN" bench-embed "$@" ;;
   delete-chat) ensure_qdrant; exec "$BIN" delete-chat "$@" ;;

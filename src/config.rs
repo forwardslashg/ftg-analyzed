@@ -132,6 +132,20 @@ pub struct SummarizerCfg {
     /// Summarize opted-in chats with the cloud provider. OFF by default and
     /// only effective when cloud.enabled is on AND the chat is opted in.
     pub use_cloud: bool,
+    /// Loop escalation (Ollama 500 "prediction aborted, token repeat limit
+    /// reached"): from the 2nd attempt after such an error, repeat_penalty.
+    pub loop_repeat_penalty: f32,
+    /// Temperature added from the 2nd attempt after a repeat-limit error.
+    pub loop_temperature_boost: f32,
+    /// Temperature is never raised above this.
+    pub loop_temperature_max: f32,
+    /// num_predict used from the 2nd attempt after a repeat-limit error
+    /// (sized for the structured JSON summary).
+    pub loop_num_predict: i64,
+    /// From the 3rd attempt after a repeat-limit error, this job's
+    /// max_input_chars is divided by this (2 = halved), so big days are split
+    /// into smaller pieces that are summarized and then merged.
+    pub loop_split_divisor: usize,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -283,6 +297,11 @@ impl Default for SummarizerCfg {
             trivial_max_chars: 40,
             max_output_tokens: 900,
             use_cloud: false,
+            loop_repeat_penalty: 1.2,
+            loop_temperature_boost: 0.2,
+            loop_temperature_max: 0.8,
+            loop_num_predict: 900,
+            loop_split_divisor: 2,
         }
     }
 }

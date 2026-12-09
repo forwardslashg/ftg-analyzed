@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { ArrowUp, ChevronsUp, CirclePause, CirclePlay, ListOrdered, Pause, Play, RefreshCw, Square } from "lucide-react";
+import { ArrowUp, ChevronsUp, CirclePause, CirclePlay, ListOrdered, RotateCcw, Pause, Play, RefreshCw, Square } from "lucide-react";
 import { api, fmtDayHeader, fmtDiscord, type QueueRow, type SumData } from "../api";
 import { Markdown } from "../markdown";
 import { useMdCtx } from "../mdctx";
@@ -141,6 +141,11 @@ export function SummariesPanel({ channelId, guildId, open, onJump }: { channelId
             {paused ? <button type="button" onClick={() => act(api.sumResume())}><Play {...I} />Resume</button> : <button type="button" disabled={!running} onClick={() => act(api.sumPause())}><Pause {...I} />Pause</button>}
             <button type="button" disabled={!running} title="Stop the requests in flight now and pause" onClick={() => act(api.sumCancel(), "Stopped. Finished pieces are kept; resume to continue.")}><Square {...I} />Cancel</button>
             <button type="button" title="Queue every chat, most recent first" onClick={() => act(api.sumQueueAll(), "Every chat is queued")}><ListOrdered {...I} />Summarize all</button>
+            {tot("error") > 0 && (
+              <button type="button" title="Re-queue jobs that ended in error (attempts reset; loop escalation kept)" onClick={() => act(api.sumRetryFailed().then((r) => setMsg(`${r.requeued} failed ${r.requeued === 1 ? "job" : "jobs"} re-queued`)))}>
+                <RotateCcw {...I} />Retry failed ({tot("error")})
+              </button>
+            )}
             <button type="button" className="icon-btn" title="Refresh" aria-label="Refresh" onClick={() => act(api.sumPlan())}><RefreshCw {...I} /></button>
           </div>
           {msg && <div className="faint small">{msg}</div>}

@@ -42,10 +42,12 @@ pub struct Counters {
     pub models: std::sync::Mutex<Vec<String>>,
     /// Every /api/chat request body, in order (tests check what reached the model).
     pub chat_bodies: std::sync::Mutex<Vec<String>>,
+    /// Simulated "prediction aborted, token repeat limit reached" replies.
+    pub repeat_limit_errors: AtomicU64,
 }
 
 /// Ways to make the mock misbehave, to exercise the embedder's recovery.
-#[derive(Default, Clone, Debug)]
+#[derive(Clone, Debug)]
 pub struct MockOptions {
     /// /api/embed answers `413 Payload Too Large` (ollama's "the input length
     /// exceeds the context length") when any input in the request is longer
@@ -73,10 +75,39 @@ pub struct MockOptions {
     pub output_tokens: Option<usize>,
     /// Agent steps never choose "answer" (to test the step budget).
     pub agent_never_answers: bool,
+    /// Simulate qwen looping: /api/chat answers HTTP 500
+    /// `{"error":"prediction aborted, token repeat limit reached"}` when the
+    /// input contains this marker, unless `options.repeat_penalty` is above
+    /// `repeat_limit_penalty_above`, or the input is shorter than
+    /// `repeat_limit_below_chars`. Env: DA_MOCK_REPEAT_LIMIT_MARKER,
+    /// DA_MOCK_REPEAT_LIMIT_PENALTY_ABOVE, DA_MOCK_REPEAT_LIMIT_BELOW_CHARS.
+    pub repeat_limit_marker: Option<String>,
+    pub repeat_limit_penalty_above: f64,
+    pub repeat_limit_below_chars: usize,
 }
 
 fn env_num(k: &str) -> Option<f64> {
     std::env::var(k).ok().and_then(|v| v.trim().parse().ok())
+}
+
+impl Default for MockOptions {
+    fn default() -> Self {
+        Self {
+            max_input_chars: None,
+            reject_marker: None,
+            latency_ms: 0,
+            prefill_chars_per_ms: 0,
+            token_ms: 0.0,
+            slots: 0,
+            parallel_penalty: 0.3,
+            bad_json: false,
+            output_tokens: None,
+            agent_never_answers: false,
+            repeat_limit_marker: None,
+            repeat_limit_penalty_above: f64::INFINITY,
+            repeat_limit_below_chars: 0,
+        }
+    }
 }
 
 impl MockOptions {
@@ -92,6 +123,9 @@ impl MockOptions {
             bad_json: false,
             output_tokens: env_num("DA_MOCK_OUTPUT_TOKENS").map(|v| v as usize).filter(|v| *v > 0),
             agent_never_answers: false,
+            repeat_limit_marker: std::env::var("DA_MOCK_REPEAT_LIMIT_MARKER").ok().filter(|v| !v.is_empty()),
+            repeat_limit_penalty_above: env_num("DA_MOCK_REPEAT_LIMIT_PENALTY_ABOVE").unwrap_or(f64::INFINITY),
+            repeat_limit_below_chars: env_num("DA_MOCK_REPEAT_LIMIT_BELOW_CHARS").unwrap_or(0.0) as usize,
         }
     }
 }
@@ -281,6 +315,14 @@ async fn mock_chat(b: Value, c: Arc<Counters>, opts: MockOptions, sem: Option<Ar
     }
     let last = msgs.last().and_then(|m| m.get("content")).and_then(|s| s.as_str()).unwrap_or("").to_string();
     let input_chars: usize = msgs.iter().filter_map(|m| m.get("content").and_then(|s| s.as_str())).map(|s| s.len()).sum();
+    if let Some(marker) = &opts.repeat_limit_marker {
+        let marked = msgs.iter().filter_map(|m| m.get("content").and_then(|s| s.as_str())).any(|t| t.contains(marker.as_str()));
+        let penalty = b.pointer("/options/repeat_penalty").and_then(|v| v.as_f64()).unwrap_or(1.1);
+        if marked && penalty <= opts.repeat_limit_penalty_above && input_chars >= opts.repeat_limit_below_chars {
+            c.repeat_limit_errors.fetch_add(1, Ordering::SeqCst);
+            return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "prediction aborted, token repeat limit reached"}))).into_response();
+        }
+    }
     let schema_has = |k: &str| b.pointer(&format!("/format/properties/{k}")).is_some();
     let think = b.get("think") == Some(&Value::Bool(true));
     let content: String = if schema_has("action") {

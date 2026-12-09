@@ -40,6 +40,59 @@ tokio::task_local! {
     static JOB_MODEL_CALLS: std::cell::Cell<u64>;
 }
 
+tokio::task_local! {
+    /// Loop escalation level of the summary job in this task: 0 = normal,
+    /// 1 = changed sampling (repeat_penalty, temperature, num_predict),
+    /// 2+ = also smaller input pieces.
+    static JOB_ESCALATION: std::cell::Cell<i64>;
+    /// Set when a model call of this job failed with the repeat-limit error.
+    static JOB_REPEAT_LIMIT: std::cell::Cell<bool>;
+}
+
+pub fn job_escalation() -> i64 {
+    JOB_ESCALATION.try_with(|c| c.get()).unwrap_or(0)
+}
+
+/// Ollama's loop guard: HTTP 500 "prediction aborted, token repeat limit reached".
+pub fn is_repeat_limit(e: &anyhow::Error) -> bool {
+    let m = format!("{e:#}").to_lowercase();
+    m.contains("repeat limit") || (m.contains("prediction aborted") && m.contains("repeat"))
+}
+
+/// Escalation for a job: at least what it carried, and one step per earlier
+/// attempt of this run.
+pub fn escalation_for(attempts: i64, carried: i64) -> i64 {
+    (attempts - 1).max(carried).max(0)
+}
+
+/// max_input_chars for this job: from escalation 2 on, divided by
+/// loop_split_divisor per level (2: halved, 3: a quarter, ...), floor 1000.
+fn escalated_input_chars(scfg: &crate::config::SummarizerCfg) -> usize {
+    escalated_input_chars_at(scfg, job_escalation())
+}
+
+fn escalated_input_chars_at(scfg: &crate::config::SummarizerCfg, esc: i64) -> usize {
+    let base = scfg.max_input_chars.max(1000);
+    if esc < 2 {
+        return base;
+    }
+    let div = scfg.loop_split_divisor.max(2) as f64;
+    ((base as f64) / div.powi((esc - 1) as i32)).round().max(1000.0) as usize
+}
+
+fn escalation_desc(esc: i64, sc: &crate::config::SummarizerCfg) -> String {
+    let mut d = format!(
+        "repeat_penalty {}, temperature {:.2}, num_predict {}",
+        sc.loop_repeat_penalty,
+        (0.2 + sc.loop_temperature_boost).min(sc.loop_temperature_max),
+        sc.loop_num_predict.max(64)
+    );
+    if esc >= 2 {
+        d.push_str(&format!(", input pieces of at most {} chars (max_input_chars {})", escalated_input_chars_at(sc, esc), sc.max_input_chars));
+    }
+    d
+}
+
 fn note_model_call() {
     let _ = JOB_MODEL_CALLS.try_with(|c| c.set(c.get() + 1));
 }
@@ -94,6 +147,10 @@ pub struct Job {
     pub period: String,
     pub start: i64,
     pub end: i64,
+    /// Attempts so far, including this one (claim increments it).
+    pub attempts: i64,
+    /// Loop escalation carried from earlier attempts or runs (v11).
+    pub escalation: i64,
 }
 
 // ---------- structured output ----------
@@ -497,9 +554,9 @@ pub fn claim(c: &Connection, max_attempts: i64) -> Result<Option<Job>> {
              SELECT 1 FROM job_deps d JOIN summary_jobs j ON j.id=d.dep_id
              WHERE d.job_id=s.id AND NOT (j.status='done' OR (j.status='error' AND j.attempts>=?2)))
            ORDER BY (q.position IS NULL), q.position, s.period_end, CASE s.level WHEN 'day' THEN 0 WHEN 'week' THEN 1 ELSE 2 END, s.id LIMIT 1)
-         RETURNING id, channel_id, level, period, period_start, period_end",
+         RETURNING id, channel_id, level, period, period_start, period_end, attempts, escalation",
         params![now_ms(), max_attempts, std::process::id() as i64],
-        |r| Ok(Job { id: r.get(0)?, channel_id: r.get(1)?, level: r.get(2)?, period: r.get(3)?, start: r.get(4)?, end: r.get(5)? }),
+        |r| Ok(Job { id: r.get(0)?, channel_id: r.get(1)?, level: r.get(2)?, period: r.get(3)?, start: r.get(4)?, end: r.get(5)?, attempts: r.get(6)?, escalation: r.get(7)? }),
     )
     .optional()?)
 }
@@ -681,6 +738,17 @@ pub fn set_held(c: &Connection, channel: &str, held: bool) -> Result<()> {
 
 /// Re-queue finished jobs whose summary is in the old Markdown-only format
 /// (no structured data), so they are regenerated with the new pipeline.
+/// "Retry failed": jobs that ended in `error` go back to `pending` with
+/// attempts reset to 0. A loop escalation stored on the job is kept, so the
+/// retries start with the escalated settings. Only `error` rows are touched:
+/// `running` jobs (possibly owned by a live serve) are left alone.
+pub fn retry_failed(c: &Connection) -> Result<usize> {
+    Ok(c.execute(
+        "UPDATE summary_jobs SET status='pending', attempts=0, owner_pid=NULL, heartbeat_ms=NULL, updated_at=?1 WHERE status='error'",
+        [now_ms()],
+    )?)
+}
+
 pub fn upgrade_old(c: &Connection) -> Result<usize> {
     Ok(c.execute(
         "UPDATE summary_jobs SET status='pending', attempts=0 WHERE status='done' AND EXISTS (
@@ -817,14 +885,22 @@ impl Summarizer {
             p = slots.acquire_owned() => p.map_err(|e| anyhow::anyhow!("{e}"))?,
             _ = cancel.cancelled() => return Err(LlmError::Cancelled.into()),
         };
-        let opts = ChatOpts {
+        let esc = job_escalation();
+        let mut opts = ChatOpts {
             model: Some(cfg.summarizer_model()),
             format: Some(schema()),
             think: Some(false),
             temperature: Some(0.2),
+            // Always capped, so a looping model can't generate forever.
             num_predict: Some(cfg.summarizer.max_output_tokens),
             ..Default::default()
         };
+        if esc >= 1 {
+            let sc = &cfg.summarizer;
+            opts.repeat_penalty = Some(sc.loop_repeat_penalty);
+            opts.temperature = Some((0.2 + sc.loop_temperature_boost).min(sc.loop_temperature_max));
+            opts.num_predict = Some(sc.loop_num_predict.max(64));
+        }
         let mut msgs = vec![ChatMsg::system(format!("{system}\n\n{SCHEMA_HINT}")), ChatMsg::user(user)];
         let mut last_raw = String::new();
         for attempt in 0..2 {
@@ -835,7 +911,16 @@ impl Summarizer {
             }
             self.stats.llm_calls.fetch_add(1, Ordering::SeqCst);
             note_model_call();
-            let out = cancel.run(prov.chat_with(&msgs, &opts)).await.map_err(|e| anyhow::Error::new(e))?;
+            let out = match cancel.run(prov.chat_with(&msgs, &opts)).await {
+                Ok(o) => o,
+                Err(e) => {
+                    let e = anyhow::Error::new(e);
+                    if is_repeat_limit(&e) {
+                        let _ = JOB_REPEAT_LIMIT.try_with(|c| c.set(true));
+                    }
+                    return Err(e);
+                }
+            };
             last_raw = out.content;
             if let Some(v) = parse_lenient(&last_raw) {
                 let d = validate(&v, allowed);
@@ -900,7 +985,7 @@ impl Summarizer {
             }
         }
         // Pieces: small sessions batched together, big ones split, each under max_input_chars.
-        let max = scfg.max_input_chars.max(1000);
+        let max = escalated_input_chars(scfg);
         let mut pieces: Vec<(String, String)> = vec![]; // (label, log)
         let mut cur = String::new();
         let mut cur_from: Option<i64> = None;
@@ -994,7 +1079,7 @@ impl Summarizer {
                 return Ok((d, kids.len()));
             }
         }
-        let max = self.cfg.summarizer.max_input_chars.max(1000);
+        let max = escalated_input_chars(&self.cfg.summarizer);
         let per = (max / active.len()).max(500);
         let mut allowed: Allowed = HashMap::new();
         for (_, d, _) in &datas {
@@ -1121,7 +1206,7 @@ impl Summarizer {
         plan_checked(&self.cfg, &mut self.db.conn()?)
     }
 
-    fn finish(&self, job: &Job, r: &Result<()>) -> Result<bool> {
+    fn finish(&self, job: &Job, r: &Result<()>, repeat_limit: bool) -> Result<bool> {
         let c = self.db.conn()?;
         match r {
             Ok(()) => Ok(true),
@@ -1133,8 +1218,19 @@ impl Summarizer {
             Err(e) => {
                 let msg = format!("{e:#}");
                 tracing::warn!("summary job {} failed: {msg}", job.id);
+                if repeat_limit || is_repeat_limit(e) {
+                    // Remember that this job loops, so its next attempt (also
+                    // after "Retry failed", which resets attempts) escalates.
+                    let used = escalation_for(job.attempts, job.escalation);
+                    let next = used + 1;
+                    c.execute("UPDATE summary_jobs SET escalation=MAX(escalation,?2) WHERE id=?1", params![job.id, next])?;
+                    tracing::warn!(
+                        "summary job {} hit Ollama's repeat-limit abort; next attempt uses loop escalation level {next}: {}",
+                        job.id, escalation_desc(next, &self.cfg.summarizer)
+                    );
+                }
                 c.execute(
-                    "UPDATE summary_jobs SET status=CASE WHEN attempts>=?3 THEN 'error' ELSE 'pending' END, error=?2, updated_at=?4 WHERE id=?1",
+                    "UPDATE summary_jobs SET status=CASE WHEN attempts>=?3 THEN 'error' ELSE 'pending' END, error=?2, updated_at=?4, owner_pid=NULL, heartbeat_ms=NULL WHERE id=?1",
                     params![job.id, msg, self.cfg.summarizer.max_attempts, now_ms()],
                 )?;
                 self.status.lock().unwrap().last_error = Some(msg);
@@ -1151,7 +1247,7 @@ impl Summarizer {
         let mut claimed = 0u64;
         *self.cancel.lock().unwrap() = Cancel::new();
         self.status.lock().unwrap().running = true;
-        let mut set: tokio::task::JoinSet<(Job, Result<()>, u64)> = tokio::task::JoinSet::new();
+        let mut set: tokio::task::JoinSet<(Job, Result<()>, u64, bool)> = tokio::task::JoinSet::new();
         let mut failed_recently = false;
         loop {
             if self.stop.load(Ordering::SeqCst) {
@@ -1178,14 +1274,22 @@ impl Summarizer {
                     claimed += 1;
                     self.status.lock().unwrap().in_flight.push(format!("{} {} {}", job.channel_id, job.level, job.period));
                     let me = self.clone();
+                    let esc = escalation_for(job.attempts, job.escalation);
+                    if esc > 0 {
+                        tracing::warn!(
+                            "summary job {} ({} {} {}): attempt {}, loop escalation level {esc}: {}",
+                            job.id, job.channel_id, job.level, job.period, job.attempts, escalation_desc(esc, &self.cfg.summarizer)
+                        );
+                    }
                     set.spawn(async move {
-                        let (r, calls) = JOB_MODEL_CALLS
+                        let (r, calls, repeat) = JOB_ESCALATION
+                            .scope(std::cell::Cell::new(esc), JOB_REPEAT_LIMIT.scope(std::cell::Cell::new(false), JOB_MODEL_CALLS
                             .scope(std::cell::Cell::new(0), async {
                                 let r = me.run_job(&job).await;
-                                (r, JOB_MODEL_CALLS.with(|c| c.get()))
-                            })
+                                (r, JOB_MODEL_CALLS.with(|c| c.get()), JOB_REPEAT_LIMIT.with(|c| c.get()))
+                            })))
                             .await;
-                        (job, r, calls)
+                        (job, r, calls, repeat)
                     });
                     if max_jobs.map(|m| claimed >= m).unwrap_or(false) {
                         break;
@@ -1213,9 +1317,9 @@ impl Summarizer {
                 _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => None,
             };
             if let Some(r) = next {
-                let (job, res, _calls) = r.map_err(|e| anyhow::anyhow!("summary task: {e}"))?;
+                let (job, res, _calls, repeat) = r.map_err(|e| anyhow::anyhow!("summary task: {e}"))?;
                 self.status.lock().unwrap().in_flight.retain(|x| x != &format!("{} {} {}", job.channel_id, job.level, job.period));
-                if self.finish(&job, &res)? {
+                if self.finish(&job, &res, repeat)? {
                     done += 1;
                     self.status.lock().unwrap().processed_this_run = done;
                 } else if res.is_err() && !self.current_cancel().is_cancelled() {
@@ -1233,8 +1337,8 @@ impl Summarizer {
         }
         // Jobs in flight: on cancel they end at once (requests dropped).
         while let Some(r) = set.join_next().await {
-            let (job, res, _calls) = r.map_err(|e| anyhow::anyhow!("summary task: {e}"))?;
-            if self.finish(&job, &res)? {
+            let (job, res, _calls, repeat) = r.map_err(|e| anyhow::anyhow!("summary task: {e}"))?;
+            if self.finish(&job, &res, repeat)? {
                 done += 1;
             }
         }

@@ -16,6 +16,7 @@ pub struct ChatOpts {
     pub num_predict: Option<i64>,
     pub temperature: Option<f32>,
     pub keep_alive: Option<Value>,
+    pub repeat_penalty: Option<f32>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -158,6 +159,9 @@ impl Ollama {
         let mut options = json!({"num_ctx": o.num_ctx.unwrap_or(self.num_ctx), "temperature": o.temperature.unwrap_or(self.temperature)});
         if let Some(n) = o.num_predict {
             options["num_predict"] = json!(n);
+        }
+        if let Some(r) = o.repeat_penalty {
+            options["repeat_penalty"] = json!(r);
         }
         let mut body = json!({
             "model": o.model.clone().unwrap_or_else(|| self.chat_model.clone()),

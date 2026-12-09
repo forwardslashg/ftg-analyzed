@@ -227,6 +227,7 @@ pub fn router(st: AppState) -> Router {
         .route("/summarizer/queue/order", post(sum_queue_order))
         .route("/summarizer/queue/hold", post(sum_queue_hold))
         .route("/summarizer/upgrade", post(sum_upgrade))
+        .route("/summarizer/retry-failed", post(sum_retry_failed))
         .route("/embed/status", get(embed_status))
         .route("/embed/start", post(embed_start))
         .route("/cloud", get(cloud_status))
@@ -926,6 +927,12 @@ async fn sum_queue_hold(State(s): State<AppState>, Js(q): Js<QueueHold>) -> R<Va
 async fn sum_upgrade(State(s): State<AppState>) -> R<Value> {
     let db = s.db.clone();
     Ok(Json(json!({"requeued": blocking(move || summarizer::upgrade_old(&db.conn()?)).await?})))
+}
+/// "Retry failed": error jobs back to pending, attempts reset, stored loop
+/// escalation kept. Running jobs are not touched.
+async fn sum_retry_failed(State(s): State<AppState>) -> R<Value> {
+    let db = s.db.clone();
+    Ok(Json(json!({"requeued": blocking(move || summarizer::retry_failed(&db.conn()?)).await?})))
 }
 async fn sum_plan(State(s): State<AppState>) -> R<Value> {
     let db = s.db.clone();

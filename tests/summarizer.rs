@@ -145,7 +145,7 @@ async fn busy_day_uses_map_reduce() {
     s.startup().unwrap();
     let job = c
         .query_row("SELECT id, channel_id, level, period, period_start, period_end FROM summary_jobs WHERE level='day' AND period=?1", [&day], |r| {
-            Ok(summarizer::Job { id: r.get(0)?, channel_id: r.get(1)?, level: r.get(2)?, period: r.get(3)?, start: r.get(4)?, end: r.get(5)? })
+            Ok(summarizer::Job { id: r.get(0)?, channel_id: r.get(1)?, level: r.get(2)?, period: r.get(3)?, start: r.get(4)?, end: r.get(5)?, attempts: 1, escalation: 0 })
         })
         .unwrap();
     s.run_job(&job).await.unwrap();
@@ -200,7 +200,7 @@ fn job_for(db: &discord_analyzer::db::Db, sql_where: &str) -> summarizer::Job {
     db.conn()
         .unwrap()
         .query_row(&format!("SELECT id, channel_id, level, period, period_start, period_end FROM summary_jobs WHERE {sql_where} LIMIT 1"), [], |r| {
-            Ok(summarizer::Job { id: r.get(0)?, channel_id: r.get(1)?, level: r.get(2)?, period: r.get(3)?, start: r.get(4)?, end: r.get(5)? })
+            Ok(summarizer::Job { id: r.get(0)?, channel_id: r.get(1)?, level: r.get(2)?, period: r.get(3)?, start: r.get(4)?, end: r.get(5)?, attempts: 1, escalation: 0 })
         })
         .unwrap()
 }

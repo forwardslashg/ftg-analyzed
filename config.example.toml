@@ -55,8 +55,15 @@ session_gap_secs = 1800   # a quiet gap this long starts a new conversation sess
 batch_min_chars = 1500    # small sessions are batched into one call up to this size
 trivial_max_messages = 3  # days this small are summarized without the model
 trivial_max_chars = 40
-max_output_tokens = 900
+max_output_tokens = 900   # sane cap on generated tokens per call, so a looping model can't run away
 max_attempts = 3
+# Loop escalation: when Ollama answers 500 "prediction aborted, token repeat
+# limit reached", each retry of that job changes the request (see README).
+loop_repeat_penalty = 1.2     # attempt 2+ after that error: repeat_penalty (Ollama default 1.1)
+loop_temperature_boost = 0.2  # attempt 2+: temperature 0.2 + this
+loop_temperature_max = 0.8    # ...but never above this
+loop_num_predict = 900        # attempt 2+: num_predict for the structured JSON output
+loop_split_divisor = 2        # attempt 3+: this job's max_input_chars / 2 (split into smaller pieces)
 yield_to_embedding = true # pause while embeddings run
 use_cloud = false         # also needs cloud.enabled and the chat's cloud opt-in
 # model = "qwen3.5:9b"    # default: ollama.chat_model

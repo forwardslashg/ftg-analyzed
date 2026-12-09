@@ -60,6 +60,10 @@ enum Cmd {
         /// Re-queue summaries made before the structured format, to regenerate them.
         #[arg(long)]
         upgrade: bool,
+        /// Re-queue summary jobs that ended in `error` (attempts reset; a stored
+        /// loop escalation is kept, so retries use the escalated settings).
+        #[arg(long)]
+        retry_failed: bool,
     },
     /// Start the web UI + API.
     Serve,
@@ -201,7 +205,7 @@ async fn main() -> Result<()> {
                 println!("{skipped_all} chunks are skipped in total (see the warnings above; retry them with ./run.sh embed --retry-skipped)");
             }
         }
-        Cmd::Summarize { plan_only, pause, resume, rebuild_tz, cancel, all, queue, prioritize, upgrade } => {
+        Cmd::Summarize { plan_only, pause, resume, rebuild_tz, cancel, all, queue, prioritize, upgrade, retry_failed } => {
             let db = Db::open(&cfg.db_path())?;
             let c = db.conn()?;
             if rebuild_tz {
@@ -220,6 +224,10 @@ async fn main() -> Result<()> {
                 discord_analyzer::summarizer::request_cancel(&c)?;
                 println!("summarizer cancel requested: requests in flight stop within a second and the summarizer is paused (resume with --resume)");
                 return Ok(());
+            }
+            if retry_failed {
+                let n = discord_analyzer::summarizer::retry_failed(&c)?;
+                println!("re-queued {n} failed summary jobs (attempts reset; stored loop escalation kept)");
             }
             if upgrade {
                 let n = discord_analyzer::summarizer::upgrade_old(&c)?;
@@ -252,7 +260,7 @@ async fn main() -> Result<()> {
                 }
                 return Ok(());
             }
-            if upgrade || all || !prioritize.is_empty() {
+            if upgrade || all || !prioritize.is_empty() || retry_failed {
                 // Only the queue changed; a running `serve` picks it up. Run
                 // `summarize` without flags to work through it in the foreground.
                 println!("queue updated; `serve` works through it, or run `summarize` (no flags) to do it in the foreground");

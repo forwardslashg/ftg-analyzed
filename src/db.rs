@@ -253,6 +253,16 @@ fn migrate(c: &Connection) -> Result<()> {
         v = 10;
         set_schema_version(c, v)?;
     }
+    // v11: escalation level of a summary job after Ollama's "prediction
+    // aborted, token repeat limit reached" (a looping model). Kept across
+    // "Retry failed", so a re-queued job retries with the escalated settings.
+    if v < 11 {
+        if !has_column(c, "summary_jobs", "escalation")? {
+            c.execute_batch("ALTER TABLE summary_jobs ADD COLUMN escalation INTEGER NOT NULL DEFAULT 0;")?;
+        }
+        v = 11;
+        set_schema_version(c, v)?;
+    }
     Ok(())
 }
 
