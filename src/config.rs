@@ -487,14 +487,20 @@ pub fn is_loopback_url(url: &str) -> bool {
 /// with the old summarizer defaults (`concurrency = 1`, `delay_ms = 3000`),
 /// which override the new ones and keep the summarizer slow. Warn, and never
 /// rewrite the user's file.
-pub fn old_summarizer_defaults_warning(cfg: &Config) -> Option<String> {
+pub fn old_summarizer_defaults_warning(cfg: &Config, path: Option<&std::path::Path>) -> Option<String> {
     let s = &cfg.summarizer;
+    let mut notes = vec![];
     if s.concurrency <= 1 && s.delay_ms >= 3000 {
-        Some(format!(
+        notes.push(format!(
             "note: [summarizer] uses the old defaults (concurrency = {}, delay_ms = {}). For faster summaries set concurrency = 2 and delay_ms = 0 in config.toml (see config.example.toml); this file is not changed automatically.",
             s.concurrency, s.delay_ms
-        ))
-    } else {
-        None
+        ));
     }
+    let main = path.map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from("config.toml"));
+    // A missing file is a fresh install with the new defaults: no warning.
+    let has_ask = std::fs::read_to_string(&main).map(|t| t.lines().any(|l| l.trim_start().starts_with("[ask]"))).unwrap_or(true);
+    if !has_ask {
+        notes.push("note: config.toml has no [ask] section, so Ask uses the built-in defaults (see the [ask] section in config.example.toml); this file is not changed automatically.".into());
+    }
+    if notes.is_empty() { None } else { Some(notes.join("\n")) }
 }

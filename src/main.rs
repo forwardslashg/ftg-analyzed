@@ -126,7 +126,7 @@ async fn main() -> Result<()> {
         cfg
     };
     if matches!(cli.cmd, Cmd::Serve | Cmd::Summarize { .. }) {
-        if let Some(w) = discord_analyzer::config::old_summarizer_defaults_warning(&cfg) {
+        if let Some(w) = discord_analyzer::config::old_summarizer_defaults_warning(&cfg, cli.config.as_deref()) {
             eprintln!("{w}");
         }
     }
