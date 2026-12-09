@@ -84,9 +84,17 @@ pub struct EmbeddingCfg {
     pub window_overlap: usize,
     /// Characters of a reply's parent prepended when it is outside the window.
     pub reply_parent_chars: usize,
-    /// Hard cap on one embedded text (we send truncate:false, so stay under
-    /// the model's context).
+    /// Hard cap on one chunk's text at chunking time.
     pub max_text_chars: usize,
+    /// Hard cap on the characters of one input sent to /api/embed (after the
+    /// chunk is built; the stored chunk text is untouched). Env:
+    /// DA_EMBED_MAX_CHARS.
+    pub max_input_chars: usize,
+    /// The embedding model's context window in tokens. Every input is cut so
+    /// its *estimated* token count (no tokenizer is available locally, so a
+    /// conservative per-character estimate) stays under 85% of this. Env:
+    /// DA_EMBED_CONTEXT_TOKENS.
+    pub context_tokens: usize,
     /// Prefixes some embedding models expect (nomic-embed-text does).
     pub doc_prefix: String,
     pub query_prefix: String,
@@ -195,6 +203,8 @@ impl Default for EmbeddingCfg {
             window_overlap: 2,
             reply_parent_chars: 200,
             max_text_chars: 6000,
+            max_input_chars: 4000,
+            context_tokens: 2048,
             // EmbeddingGemma 2 task prefixes.
             doc_prefix: "title: none | text: ".into(),
             query_prefix: "task: search result | query: ".into(),
@@ -321,6 +331,8 @@ impl Config {
         if let Ok(v) = std::env::var("DA_QDRANT_URL") { cfg.qdrant.url = v; }
         if let Ok(v) = std::env::var("DA_DATA_DIR") { cfg.data_dir = v.into(); }
         if let Ok(v) = std::env::var("DA_BIND") { cfg.server.bind = v; }
+        if let Some(n) = std::env::var("DA_EMBED_MAX_CHARS").ok().and_then(|v| v.trim().parse::<usize>().ok()) { cfg.embedding.max_input_chars = n.max(16); }
+        if let Some(n) = std::env::var("DA_EMBED_CONTEXT_TOKENS").ok().and_then(|v| v.trim().parse::<usize>().ok()) { cfg.embedding.context_tokens = n.max(16); }
         Ok(cfg)
     }
 

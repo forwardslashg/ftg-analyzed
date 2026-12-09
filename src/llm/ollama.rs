@@ -75,9 +75,11 @@ impl Ollama {
     /// Batched embeddings via /api/embed.
     pub async fn embed(&self, inputs: &[String]) -> Result<Vec<Vec<f32>>, LlmError> {
         self.guard()?;
-        // truncate:false -> Ollama errors instead of silently cutting text;
-        // callers cap text length (embedding.max_text_chars).
-        let mut body = json!({"model": self.embed_model, "input": inputs, "keep_alive": self.keep_alive, "truncate": false});
+        // truncate:true as a safety net: callers already cut every input to the
+        // model's context (embed::fit_input), and Ollama trims whatever is left.
+        // A server that still answers 413 / "context length" is handled by the
+        // embed loop (split, truncate harder, skip).
+        let mut body = json!({"model": self.embed_model, "input": inputs, "keep_alive": self.keep_alive, "truncate": true});
         if let Some(d) = self.dimensions {
             body["dimensions"] = json!(d);
         }

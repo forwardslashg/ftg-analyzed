@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ./run.sh [serve|import <paths..>|embed [--rebuild]|summarize [--pause|--resume|--plan-only]|status|
+# ./run.sh [serve|import <paths..>|embed [--rebuild] [--retry-skipped]|summarize [--pause|--resume|--plan-only]|status|
 #           delete-chat <channel_id>|bench-embed [--sample N]|gen-fixture ...|mock-serve|qdrant|stop|prune [--yes]]
 set -euo pipefail
 umask 077   # data, logs and summaries are private (700/600)

@@ -109,14 +109,14 @@ If it shows a CPU/GPU split, the model doesn't fit in VRAM:
 |---|---|
 | `serve` (default) | starts Qdrant if it isn't running, checks Ollama, serves the UI and API on 127.0.0.1:8484; the summarizer worker runs in the background |
 | `import <paths..> [--force]` | imports `.json` / `.csv` DCE files or folders (recursive) |
-| `embed [--rebuild]` | chunks new messages and embeds them into Qdrant (resumable; append-only). Plain `./run.sh embed` talks to the real Ollama on :11434; when testing against `mock-serve`, set `DA_OLLAMA_URL=http://127.0.0.1:11435` (mock-serve prints the exact line) |
+| `embed [--rebuild] [--retry-skipped]` | chunks new messages and embeds them into Qdrant (resumable; append-only; see "Embedding limits and resume" below). Plain `./run.sh embed` talks to the real Ollama on :11434; when testing against `mock-serve`, set `DA_OLLAMA_URL=http://127.0.0.1:11435` (mock-serve prints the exact line) |
 | `summarize [--pause\|--resume\|--plan-only\|--rebuild-tz]` | runs the summarizer in the foreground, toggles the persistent pause flag, or re-plans summaries for the current timezone |
 | `status` | counts, embedding progress, summary job states |
 | `delete-chat <channel_id>` | removes a chat everywhere: Qdrant (both collections), SQLite, FTS, chunks, summaries and their files, jobs, import records and the cloud opt-in; then VACUUMs |
 | `bench-embed [--sample 5000]` | measures embedding throughput and projects the time for the full run |
 | `gen-fixture --out DIR [--set-scale N] [--size-mb N]` | writes **synthetic** DCE exports |
 | `gen-fixture` note | The generated fixture is a snapshot: its "today"/"yesterday" QA messages (in #general) get the dates of the day `gen-fixture` ran. If you generate it on an earlier day, rerun `gen-fixture` and re-import to see "Today at"/"Yesterday at". |
-| `mock-serve` | no GPU needed: runs a fake Ollama on :11435, embeds, then serves (for testing and demos). A mock Ollama already on :11435 is reused only if it reports this build's mock version; a stale one is restarted only if this checkout's `run.sh` started it (recorded in `data/mock-ollama.pid`). Otherwise `mock-serve` stops with a message; use `DA_MOCK_PORT=<port>` to pick another port. It checks that the serve port (`server.bind`, default 8484) is free before starting the mock. When it exits it stops the mock it started (not a reused one); set `DA_KEEP_MOCK=1` to leave it running |
+| `mock-serve` | no GPU needed: runs a fake Ollama on :11435, embeds, then serves (for testing and demos). A mock Ollama already on :11435 is reused only if it reports this build's mock version; a stale one is restarted only if this checkout's `run.sh` started it (recorded in `data/mock-ollama.pid`). Otherwise `mock-serve` stops with a message; use `DA_MOCK_PORT=<port>` to pick another port. It checks that the serve port (`server.bind`, default 8484) is free before starting the mock. To test the embedder's recovery, start the mock with `DA_MOCK_MAX_INPUT_CHARS=<n>` (answers 413 to any `/api/embed` input longer than n characters) and/or `DA_MOCK_REJECT_MARKER=<text>` (413 for any input containing it). When it exits it stops the mock it started (not a reused one); set `DA_KEEP_MOCK=1` to leave it running |
 | `qdrant` / `stop` | starts the bundled Qdrant; `stop` stops only the Qdrant that this `run.sh` started (the pid in `data/qdrant/qdrant.pid` must be a live qdrant using this repo's `data/qdrant/config.yaml`) |
 | `prune [--yes]` | lists this app's unused Qdrant collections (older embedding models or dimensions); `--yes` drops them (also in Settings → Old Qdrant collections) |
 
@@ -244,7 +244,7 @@ Fixed after the security review of commit `98439cf`. Each item has a regression 
 
 Copy `config.example.toml` → `config.toml` (setup.sh does this). Secrets go in `config.local.toml`; see `config.local.example.toml`.
 
-Env overrides: `DA_OLLAMA_URL`, `DA_QDRANT_URL`, `DA_DATA_DIR`, `DA_BIND`.
+Env overrides: `DA_OLLAMA_URL`, `DA_QDRANT_URL`, `DA_DATA_DIR`, `DA_BIND`, `DA_EMBED_MAX_CHARS` (default 4000), `DA_EMBED_CONTEXT_TOKENS` (default 2048); see "Embedding limits and resume".
 
 **Model defaults** (decided by Slash, Dec 2026; switchable in Settings):
 
@@ -259,6 +259,14 @@ Env overrides: `DA_OLLAMA_URL`, `DA_QDRANT_URL`, `DA_DATA_DIR`, `DA_BIND`.
 - Changing the embed model or dims creates a *new* pair of collections, named by model and dims, so the old index isn't corrupted. Then run `./run.sh embed`.
 
 **Throughput:** for ~694k messages, Beatrice's estimate is **1–3 h [estimate]** on an 8 GB GPU. Measure yours with `./run.sh bench-embed`. It embeds a 5k sample and prints texts/s and the projected total. `[embed] batch_size` is 128; values from 64 to 256 are reasonable. Embedding commits progress per batch, so Ctrl-C and resume are safe.
+
+### Embedding limits and resume
+
+**Input limits.** `embed` never sends more than the model can take. Every input (doc prefix + chunk text) is cut to at most `[embedding] max_input_chars` characters (default 4000, env `DA_EMBED_MAX_CHARS`) and to an *estimated* 85% of `context_tokens` (default 2048, env `DA_EMBED_CONTEXT_TOKENS`; set it to your model's real context). There is no tokenizer for the model on this machine, so the estimate is deliberately high: letters and spaces count 0.3 token, digits and punctuation 0.7, non-ASCII characters (CJK, accents) 1, characters outside the BMP (most emoji) 2. Plain chat is barely touched; walls of emoji, CJK or URLs are cut. The stored chunk text and what search shows are never cut. Every `/api/embed` request also carries `"truncate": true`.
+
+**If Ollama still refuses** (`413 Payload Too Large`, "input length exceeds the context length"), the batch is split in half and retried, recursively. A single input that still fails is cut to half and then a quarter, and if that also fails it is **skipped**: a `WARN` names its chunk and message ids and it is recorded in `chunks.embed_skip_model`, so reruns do not retry it. One bad input never aborts the run. Other errors (Ollama down, model missing) still stop it, and a rerun resumes. At the end, `embed` prints how many inputs were truncated and skipped in this run, and `status` shows the number skipped overall. `./run.sh embed --retry-skipped` puts skipped chunks back in the queue, for example after raising `DA_EMBED_CONTEXT_TOKENS`.
+
+**How resume decides what is done.** The marker is local: `chunks.embed_model` in SQLite. A chunk counts as done when it carries the current model tag (`model@dims`). The marker is written only after the batch's points are in Qdrant (point id = chunk id), so every point written before a crash or Ctrl-C counts as done, and the batch in flight at that moment (at most one) is simply embedded again, which overwrites the same point ids. On start, `embed` re-chunks only channels whose message count changed (an unchanged import changes nothing, and the chunk ids stay), then embeds the chunks without the marker, one collection at a time (messages, then windows), shortest first. It does not ask Qdrant which ids exist. The one exception: if a Qdrant collection does not exist (storage wiped), its chunks lose the marker and are embedded again. Changing the chunker settings or the model/dims is what forces a full re-embed (`--rebuild`); changing `DA_EMBED_*` limits is not.
 
 ## Tests
 

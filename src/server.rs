@@ -555,8 +555,8 @@ async fn embed_status(State(s): State<AppState>) -> R<Value> {
     let st = s.embed.status.lock().unwrap().clone();
     let db = s.db.clone();
     let model = s.cfg().embed_model_tag();
-    let (t, d) = blocking(move || crate::embed::counts(&db, &model)).await?;
-    Ok(Json(json!({"running": s.embed.active.load(Ordering::SeqCst), "total_chunks": t, "embedded_chunks": d, "last_error": st.last_error, "model": s.cfg().embed_model_tag(), "collections": [s.cfg().collection("messages"), s.cfg().collection("windows")]})))
+    let (t, d, sk) = blocking(move || Ok((crate::embed::counts(&db, &model)?, crate::embed::skipped_total(&db, &model)?)).map(|((t, d), sk)| (t, d, sk))).await?;
+    Ok(Json(json!({"running": s.embed.active.load(Ordering::SeqCst), "total_chunks": t, "embedded_chunks": d, "skipped_chunks": sk, "truncated": st.truncated, "skipped": st.skipped, "last_error": st.last_error, "model": s.cfg().embed_model_tag(), "collections": [s.cfg().collection("messages"), s.cfg().collection("windows")]})))
 }
 
 #[derive(Deserialize, Default)]

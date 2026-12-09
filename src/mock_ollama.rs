@@ -21,6 +21,33 @@ pub struct Counters {
     pub chat: AtomicU64,
     pub embed: AtomicU64,
     pub embed_inputs: AtomicU64,
+    /// /api/embed requests answered with 413.
+    pub embed_rejected: AtomicU64,
+    /// /api/embed requests that carried `"truncate": true`.
+    pub embed_truncate_true: AtomicU64,
+    /// Longest single input (in chars) seen in any /api/embed request.
+    pub embed_max_len: AtomicU64,
+}
+
+/// Ways to make the mock misbehave, to exercise the embedder's recovery.
+#[derive(Default, Clone, Debug)]
+pub struct MockOptions {
+    /// /api/embed answers `413 Payload Too Large` (ollama's "the input length
+    /// exceeds the context length") when any input in the request is longer
+    /// than this many chars. Env for `mock-serve`: DA_MOCK_MAX_INPUT_CHARS.
+    pub max_input_chars: Option<usize>,
+    /// ...or when any input contains this text (a "poison" input that no
+    /// amount of truncation fixes unless the marker is cut off).
+    pub reject_marker: Option<String>,
+}
+
+impl MockOptions {
+    pub fn from_env() -> Self {
+        Self {
+            max_input_chars: std::env::var("DA_MOCK_MAX_INPUT_CHARS").ok().and_then(|v| v.trim().parse().ok()),
+            reject_marker: std::env::var("DA_MOCK_REJECT_MARKER").ok().filter(|v| !v.is_empty()),
+        }
+    }
 }
 
 pub fn embed_text(t: &str) -> Vec<f32> {
@@ -46,6 +73,10 @@ pub fn embed_text(t: &str) -> Vec<f32> {
 }
 
 pub fn router(c: Arc<Counters>) -> Router {
+    router_with(c, MockOptions::default())
+}
+
+pub fn router_with(c: Arc<Counters>, opts: MockOptions) -> Router {
     let c1 = c.clone();
     let c2 = c.clone();
     Router::new()
@@ -57,6 +88,7 @@ pub fn router(c: Arc<Counters>) -> Router {
             "/api/embed",
             post(move |Json(b): Json<Value>| {
                 let c = c1.clone();
+                let opts = opts.clone();
                 async move {
                     let inputs: Vec<String> = match b.get("input") {
                         Some(Value::String(s)) => vec![s.clone()],
@@ -64,8 +96,22 @@ pub fn router(c: Arc<Counters>) -> Router {
                         _ => vec![],
                     };
                     c.embed.fetch_add(1, Ordering::SeqCst);
+                    if b.get("truncate") == Some(&Value::Bool(true)) {
+                        c.embed_truncate_true.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let longest = inputs.iter().map(|t| t.chars().count()).max().unwrap_or(0);
+                    c.embed_max_len.fetch_max(longest as u64, Ordering::SeqCst);
+                    let too_long = opts.max_input_chars.map(|m| longest > m).unwrap_or(false);
+                    let poisoned = opts.reject_marker.as_ref().map(|m| inputs.iter().any(|t| t.contains(m.as_str()))).unwrap_or(false);
+                    if too_long || poisoned {
+                        c.embed_rejected.fetch_add(1, Ordering::SeqCst);
+                        return (
+                            axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                            Json(json!({"error": "the input length exceeds the context length"})),
+                        );
+                    }
                     c.embed_inputs.fetch_add(inputs.len() as u64, Ordering::SeqCst);
-                    Json(json!({"model": b.get("model"), "embeddings": inputs.iter().map(|t| embed_text(t)).collect::<Vec<_>>()}))
+                    (axum::http::StatusCode::OK, Json(json!({"model": b.get("model"), "embeddings": inputs.iter().map(|t| embed_text(t)).collect::<Vec<_>>()})))
                 }
             }),
         )
@@ -102,10 +148,14 @@ pub fn router(c: Arc<Counters>) -> Router {
 
 /// Bind on `addr` (use port 0 for tests) and serve in the background.
 pub async fn spawn(addr: &str) -> anyhow::Result<(std::net::SocketAddr, Arc<Counters>)> {
+    spawn_with(addr, MockOptions::default()).await
+}
+
+pub async fn spawn_with(addr: &str, opts: MockOptions) -> anyhow::Result<(std::net::SocketAddr, Arc<Counters>)> {
     let c = Arc::new(Counters::default());
     let l = tokio::net::TcpListener::bind(addr).await?;
     let a = l.local_addr()?;
-    let r = router(c.clone());
+    let r = router_with(c.clone(), opts);
     tokio::spawn(async move {
         let _ = axum::serve(l, r).await;
     });

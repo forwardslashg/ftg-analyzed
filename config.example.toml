@@ -37,7 +37,10 @@ window_max_messages = 10
 window_max_chars = 1600   # ~400 tokens
 window_overlap = 2
 reply_parent_chars = 200
-max_text_chars = 6000     # we send truncate:false; texts are capped here instead
+max_text_chars = 6000     # chunk text cap at chunking time
+max_input_chars = 4000    # hard cap on one input sent to /api/embed (env DA_EMBED_MAX_CHARS)
+context_tokens = 2048     # the embedding model's context; inputs are cut to ~85% of it by an
+                          # estimated token count (env DA_EMBED_CONTEXT_TOKENS)
 doc_prefix = "title: none | text: "
 query_prefix = "task: search result | query: "
 batch_delay_ms = 0        # raise to leave the GPU breathing room

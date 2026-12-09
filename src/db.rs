@@ -173,6 +173,15 @@ fn migrate(c: &Connection) -> Result<()> {
         v = 3;
         set_schema_version(c, v)?;
     }
+    // v4: chunks that the embedder had to give up on (the model refused even a
+    // heavily truncated input). Keyed by model so a model change retries them.
+    if v < 4 {
+        if !has_column(c, "chunks", "embed_skip_model")? {
+            c.execute_batch("ALTER TABLE chunks ADD COLUMN embed_skip_model TEXT;")?;
+        }
+        v = 4;
+        set_schema_version(c, v)?;
+    }
     Ok(())
 }
 

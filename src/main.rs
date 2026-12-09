@@ -27,6 +27,10 @@ enum Cmd {
     Embed {
         #[arg(long)]
         rebuild: bool,
+        /// Try again the chunks an earlier run had to skip (the embedding
+        /// model refused them even truncated).
+        #[arg(long)]
+        retry_skipped: bool,
     },
     /// Run the summarizer in the foreground until no jobs are left.
     Summarize {
@@ -129,8 +133,11 @@ async fn main() -> Result<()> {
                 std::process::exit(2);
             }
         }
-        Cmd::Embed { rebuild } => {
+        Cmd::Embed { rebuild, retry_skipped } => {
             let db = Db::open(&cfg.db_path())?;
+            if retry_skipped {
+                println!("cleared {} skipped chunks", embed::clear_skips(&db)?);
+            }
             let h = embed::EmbedHandle::default();
             let st = h.status.clone();
             let ticker = tokio::spawn(async move {
@@ -144,6 +151,11 @@ async fn main() -> Result<()> {
             ticker.abort();
             let s = r?;
             println!("done: {}/{} chunks embedded into {}", s.embedded_chunks, s.total_chunks, s.collection);
+            println!("this run: {} inputs truncated to fit the model's context, {} skipped", s.truncated, s.skipped);
+            let skipped_all = embed::skipped_total(&db, &cfg.embed_model_tag()).unwrap_or(0);
+            if skipped_all > 0 {
+                println!("{skipped_all} chunks are skipped in total (see the warnings above; retry them with ./run.sh embed --retry-skipped)");
+            }
         }
         Cmd::Summarize { plan_only, pause, resume, rebuild_tz } => {
             let db = Db::open(&cfg.db_path())?;
@@ -233,7 +245,8 @@ async fn main() -> Result<()> {
             let m: i64 = c.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
             let ch: i64 = c.query_row("SELECT COUNT(*) FROM channels", [], |r| r.get(0))?;
             let (t, d) = embed::counts(&db, &cfg.embed_model_tag())?;
-            println!("messages: {m}\nchannels: {ch}\nchunks embedded: {d}/{t} ({})", cfg.embed_model_tag());
+            let sk = embed::skipped_total(&db, &cfg.embed_model_tag()).unwrap_or(0);
+            println!("messages: {m}\nchannels: {ch}\nchunks embedded: {d}/{t} ({}){}", cfg.embed_model_tag(), if sk > 0 { format!(", of which {sk} skipped") } else { String::new() });
             println!("summary jobs: {:?}", discord_analyzer::summarizer::counts(&c)?);
             println!("summarizer paused: {}", discord_analyzer::summarizer::is_paused(&c)?);
             println!("cloud enabled: {}", cfg.cloud.enabled);
@@ -261,7 +274,7 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::json!({"mock": "discord-analyzer", "version": mock_ollama::MOCK_VERSION, "build": mock_ollama::MOCK_BUILD}));
         }
         Cmd::MockOllama { bind, .. } => {
-            let (a, _) = mock_ollama::spawn(&bind).await?;
+            let (a, _) = mock_ollama::spawn_with(&bind, mock_ollama::MockOptions::from_env()).await?;
             println!("mock ollama on http://{a}  (set ollama.url to this)");
             tokio::signal::ctrl_c().await?;
         }
