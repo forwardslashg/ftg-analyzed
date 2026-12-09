@@ -38,6 +38,8 @@ pub enum LlmError {
     NoKey(String),
     #[error("{0}")]
     Request(String),
+    #[error("cancelled")]
+    Cancelled,
 }
 
 #[derive(Clone, Debug)]
@@ -54,6 +56,25 @@ impl Provider {
         match self {
             Provider::Ollama(o) => format!("local:{}", o.chat_model),
             Provider::Cloud(c) => format!("cloud:{}:{}", c.name, c.model),
+        }
+    }
+    /// Structured / optioned chat. Cloud providers get the same messages
+    /// (the schema is also spelled out in the prompt) and ignore the options.
+    pub async fn chat_with(&self, msgs: &[ChatMsg], o: &ollama::ChatOpts) -> Result<ollama::ChatOut, LlmError> {
+        match self {
+            Provider::Ollama(x) => x.chat_with(msgs, o).await,
+            Provider::Cloud(c) => Ok(ollama::ChatOut { content: c.chat(msgs).await?, thinking: String::new() }),
+        }
+    }
+    /// Streamed chat; cloud replies arrive as one piece.
+    pub async fn chat_stream(&self, msgs: &[ChatMsg], o: &ollama::ChatOpts, on: &mut (dyn FnMut(ollama::StreamEv<'_>) + Send)) -> Result<ollama::ChatOut, LlmError> {
+        match self {
+            Provider::Ollama(x) => x.chat_stream(msgs, o, on).await,
+            Provider::Cloud(c) => {
+                let t = c.chat(msgs).await?;
+                on(ollama::StreamEv::Content(&t));
+                Ok(ollama::ChatOut { content: t, thinking: String::new() })
+            }
         }
     }
     pub async fn chat(&self, msgs: &[ChatMsg]) -> Result<String, LlmError> {

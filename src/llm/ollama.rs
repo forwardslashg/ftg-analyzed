@@ -5,6 +5,30 @@ use serde_json::{json, Value};
 use super::{ChatMsg, LlmError};
 use crate::config::Config;
 
+/// Per-request chat options; `None` uses the client's defaults.
+#[derive(Clone, Debug, Default)]
+pub struct ChatOpts {
+    pub model: Option<String>,
+    /// JSON schema (or "json") for structured output.
+    pub format: Option<Value>,
+    pub think: Option<bool>,
+    pub num_ctx: Option<u32>,
+    pub num_predict: Option<i64>,
+    pub temperature: Option<f32>,
+    pub keep_alive: Option<Value>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ChatOut {
+    pub content: String,
+    pub thinking: String,
+}
+
+pub enum StreamEv<'a> {
+    Thinking(&'a str),
+    Content(&'a str),
+}
+
 #[derive(Clone, Debug)]
 pub struct Ollama {
     pub url: String,
@@ -70,6 +94,101 @@ impl Ollama {
             return Err(LlmError::Request(format!("ollama {status}: {}", v.get("error").and_then(|e| e.as_str()).unwrap_or(""))));
         }
         Ok(v.pointer("/message/content").and_then(|c| c.as_str()).unwrap_or("").trim().to_string())
+    }
+
+    /// Chat with per-request options (JSON schema `format`, thinking, context
+    /// size, output cap). Not streamed.
+    pub async fn chat_with(&self, msgs: &[ChatMsg], o: &ChatOpts) -> Result<ChatOut, LlmError> {
+        self.guard()?;
+        let r = self.post_chat(msgs, o, false).await?;
+        let status = r.status();
+        let v: Value = r.json().await.map_err(|e| LlmError::Request(format!("ollama bad response: {e}")))?;
+        if !status.is_success() {
+            return Err(LlmError::Request(format!("ollama {status}: {}", v.get("error").and_then(|e| e.as_str()).unwrap_or(""))));
+        }
+        Ok(ChatOut {
+            content: v.pointer("/message/content").and_then(|c| c.as_str()).unwrap_or("").trim().to_string(),
+            thinking: v.pointer("/message/thinking").and_then(|c| c.as_str()).unwrap_or("").trim().to_string(),
+        })
+    }
+
+    /// Streamed chat: `on` gets every thinking / content piece as it arrives.
+    /// Dropping the future closes the connection, which makes Ollama stop
+    /// generating (that is how Stop cancels a request).
+    pub async fn chat_stream(&self, msgs: &[ChatMsg], o: &ChatOpts, on: &mut (dyn FnMut(StreamEv<'_>) + Send)) -> Result<ChatOut, LlmError> {
+        self.guard()?;
+        let mut r = self.post_chat(msgs, o, true).await?;
+        let status = r.status();
+        if !status.is_success() {
+            let v: Value = r.json().await.unwrap_or(Value::Null);
+            return Err(LlmError::Request(format!("ollama {status}: {}", v.get("error").and_then(|e| e.as_str()).unwrap_or(""))));
+        }
+        let mut out = ChatOut::default();
+        let mut buf: Vec<u8> = vec![];
+        loop {
+            let chunk = r.chunk().await.map_err(|e| LlmError::Request(format!("ollama stream: {e}")))?;
+            let Some(chunk) = chunk else { break };
+            buf.extend_from_slice(&chunk);
+            while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = buf.drain(..=pos).collect();
+                let line = String::from_utf8_lossy(&line);
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+                if let Some(e) = v.get("error").and_then(|e| e.as_str()) {
+                    return Err(LlmError::Request(format!("ollama: {e}")));
+                }
+                if let Some(t) = v.pointer("/message/thinking").and_then(|c| c.as_str()).filter(|t| !t.is_empty()) {
+                    out.thinking.push_str(t);
+                    on(StreamEv::Thinking(t));
+                }
+                if let Some(t) = v.pointer("/message/content").and_then(|c| c.as_str()).filter(|t| !t.is_empty()) {
+                    out.content.push_str(t);
+                    on(StreamEv::Content(t));
+                }
+            }
+        }
+        out.content = out.content.trim().to_string();
+        Ok(out)
+    }
+
+    async fn post_chat(&self, msgs: &[ChatMsg], o: &ChatOpts, stream: bool) -> Result<reqwest::Response, LlmError> {
+        let mut options = json!({"num_ctx": o.num_ctx.unwrap_or(self.num_ctx), "temperature": o.temperature.unwrap_or(self.temperature)});
+        if let Some(n) = o.num_predict {
+            options["num_predict"] = json!(n);
+        }
+        let mut body = json!({
+            "model": o.model.clone().unwrap_or_else(|| self.chat_model.clone()),
+            "messages": msgs,
+            "stream": stream,
+            "think": o.think.unwrap_or(self.think),
+            "keep_alive": o.keep_alive.clone().unwrap_or_else(|| json!(self.keep_alive)),
+            "options": options,
+        });
+        if let Some(f) = &o.format {
+            body["format"] = f.clone();
+        }
+        self.client
+            .post(format!("{}/api/chat", self.url))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| LlmError::Request(format!("ollama unreachable: {e}")))
+    }
+
+    /// Ask Ollama to unload `model` now (`keep_alive: 0`), to free VRAM
+    /// before a bigger model is loaded.
+    pub async fn unload(&self, model: &str) -> Result<(), LlmError> {
+        self.guard()?;
+        self.client
+            .post(format!("{}/api/chat", self.url))
+            .json(&json!({"model": model, "messages": [], "keep_alive": 0}))
+            .send()
+            .await
+            .map_err(|e| LlmError::Request(format!("ollama unreachable: {e}")))?;
+        Ok(())
     }
 
     /// Batched embeddings via /api/embed.

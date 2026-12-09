@@ -69,7 +69,7 @@ fn length_errors_are_recognised() {
 #[tokio::test]
 async fn oversized_inputs_are_capped_before_sending_and_truncate_is_true() {
     // The mock refuses anything over 800 chars; the embedder must never send it.
-    let (d, mut cfg, db, counters, store) = rig(MockOptions { max_input_chars: Some(800), reject_marker: None }).await;
+    let (d, mut cfg, db, counters, store) = rig(MockOptions { max_input_chars: Some(800), reject_marker: None, ..Default::default() }).await;
     cfg.embedding.max_input_chars = 700;
     let p = d.path().join("a.json");
     export(&p, 20, &[(3, "ramen ".repeat(1500)), (9, "漢".repeat(3000))]);
@@ -92,7 +92,7 @@ async fn oversized_inputs_are_capped_before_sending_and_truncate_is_true() {
 async fn batches_are_split_truncated_harder_and_poison_inputs_skipped() {
     // No pre-cap help (limits far above the mock's), so the mock's 413s drive
     // the recovery: batch split -> single input truncated harder -> skipped.
-    let (d, mut cfg, db, counters, store) = rig(MockOptions { max_input_chars: Some(300), reject_marker: Some("POISON".into()) }).await;
+    let (d, mut cfg, db, counters, store) = rig(MockOptions { max_input_chars: Some(300), reject_marker: Some("POISON".into()), ..Default::default() }).await;
     cfg.embedding.max_input_chars = 1000;
     cfg.embedding.context_tokens = 100_000;
     cfg.embedding.window_max_chars = 100;
