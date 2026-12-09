@@ -139,16 +139,37 @@ async fn main() -> Result<()> {
                 println!("cleared {} skipped chunks", embed::clear_skips(&db)?);
             }
             let h = embed::EmbedHandle::default();
+            // Progress line every few seconds, only while the run is active
+            // and only when something changed. Before, this loop printed the
+            // same final count for as long as the run waited on Qdrant's
+            // indexing (up to 10 min, forever-looking when the collection
+            // sat at "grey"); it now stops once the run is done.
             let st = h.status.clone();
+            let wait_secs = cfg.embedding.index_wait_secs;
+            let every = std::env::var("DA_EMBED_PROGRESS_SECS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(5).max(1);
             let ticker = tokio::spawn(async move {
+                let mut last: Option<(i64, i64, String)> = None;
                 loop {
-                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    tokio::time::sleep(std::time::Duration::from_secs(every)).await;
                     let s = st.lock().unwrap().clone();
-                    eprintln!("  embedded {}/{} chunks", s.embedded_chunks, s.total_chunks);
+                    if !s.running || s.phase == "done" {
+                        break;
+                    }
+                    let now = (s.embedded_chunks, s.total_chunks, s.phase.clone());
+                    if last.as_ref() == Some(&now) {
+                        continue;
+                    }
+                    if s.phase == "indexing" {
+                        eprintln!("  all {}/{} chunks sent; waiting for Qdrant to finish indexing (at most {wait_secs}s)", s.embedded_chunks, s.total_chunks);
+                    } else {
+                        eprintln!("  embedded {}/{} chunks", s.embedded_chunks, s.total_chunks);
+                    }
+                    last = Some(now);
                 }
             });
             let r = embed::run_embedding(&cfg, &db, &h, rebuild, None).await;
             ticker.abort();
+            let _ = ticker.await;
             let s = r?;
             println!("done: {}/{} chunks embedded into {}", s.embedded_chunks, s.total_chunks, s.collection);
             println!("this run: {} inputs truncated to fit the model's context, {} skipped", s.truncated, s.skipped);

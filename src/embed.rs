@@ -33,6 +33,9 @@ pub struct EmbedStatus {
     pub truncated: i64,
     /// Inputs given up on during this run (see `chunks.embed_skip_model`).
     pub skipped: i64,
+    /// "embedding" while chunks are sent, "indexing" while waiting for Qdrant
+    /// after the last batch, "done" at the end.
+    pub phase: String,
     pub model: String,
     pub collection: String,
 }
@@ -295,6 +298,7 @@ pub async fn run_embedding(cfg: &Config, db: &Db, h: &EmbedHandle, rebuild: bool
         s.last_error = None;
         s.truncated = 0;
         s.skipped = 0;
+        s.phase = "embedding".into();
         s.model = model.clone();
         s.collection = format!("{} + {}", qm.collection, qw.collection);
     }
@@ -423,13 +427,17 @@ pub async fn run_embedding(cfg: &Config, db: &Db, h: &EmbedHandle, rebuild: bool
             let mut s = h.status.lock().unwrap();
             s.truncated = totals.truncated;
             s.skipped = totals.skipped;
+            s.phase = "indexing".into();
         }
         // Leave bulk mode (also repairs a threshold left at 0 by a crash).
         for q in [&qm, &qw] {
             if q.exists().await? {
                 q.set_indexing_threshold(10000).await?;
                 if bulk {
-                    q.wait_green(std::time::Duration::from_secs(600)).await?;
+                    let st = q.wait_green(std::time::Duration::from_secs(cfg.embedding.index_wait_secs)).await?;
+                    if st != "green" {
+                        tracing::info!("{} is still indexing in Qdrant (status {st}); that continues in the background and search works meanwhile", q.collection);
+                    }
                 }
             }
         }
@@ -439,6 +447,7 @@ pub async fn run_embedding(cfg: &Config, db: &Db, h: &EmbedHandle, rebuild: bool
     let (t, d) = counts(db, &model).unwrap_or((0, 0));
     let mut s = h.status.lock().unwrap();
     s.running = false;
+    s.phase = "done".into();
     s.total_chunks = t;
     s.embedded_chunks = d;
     if let Err(e) = &res {

@@ -29,11 +29,22 @@ pub fn count(db: &Db, sql: &str) -> i64 {
 pub type FakeQdrantStore = std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, (usize, std::collections::BTreeMap<u64, serde_json::Value>)>>>;
 
 pub async fn fake_qdrant_store() -> (String, FakeQdrantStore) {
+    let (u, s, _) = fake_qdrant_with_status("green").await;
+    (u, s)
+}
+
+/// Like `fake_qdrant_store`, but every collection reports `status` (shared,
+/// so a test can change it). An empty `optimizers_config` PATCH (the
+/// "trigger optimization" call) turns "grey" into "green", as in Qdrant.
+pub async fn fake_qdrant_with_status(status: &str) -> (String, FakeQdrantStore, std::sync::Arc<std::sync::Mutex<String>>) {
     use serde_json::json;
     let store: FakeQdrantStore = Default::default();
+    let status = std::sync::Arc::new(std::sync::Mutex::new(status.to_string()));
+    let status2 = status.clone();
     let st = store.clone();
     let app = axum::Router::new().fallback(move |method: axum::http::Method, uri: axum::http::Uri, body: String| {
         let st = st.clone();
+        let status = status2.clone();
         async move {
             let p = uri.path().to_string();
             let ok = |v: serde_json::Value| (axum::http::StatusCode::OK, axum::Json(v));
@@ -50,7 +61,7 @@ pub async fn fake_qdrant_store() -> (String, FakeQdrantStore) {
             let mut g = st.lock().unwrap();
             match (method.as_str(), tail.as_str()) {
                 ("GET", "") => match g.get(&name) {
-                    Some((dim, _)) => ok(json!({"result": {"status": "green", "config": {"params": {"vectors": {"size": dim}}}}})),
+                    Some((dim, _)) => ok(json!({"result": {"status": status.lock().unwrap().clone(), "config": {"params": {"vectors": {"size": dim}}}}})),
                     None => (axum::http::StatusCode::NOT_FOUND, axum::Json(json!({"status": {"error": "not found"}}))),
                 },
                 ("PUT", "") => {
@@ -80,14 +91,23 @@ pub async fn fake_qdrant_store() -> (String, FakeQdrantStore) {
                     }
                     ok(json!({"result": {"status": "completed"}}))
                 }
-                _ => ok(json!({"result": {}})), // index creation, optimizer PATCH
+                ("PATCH", "") => {
+                    if body.get("optimizers_config") == Some(&json!({})) {
+                        let mut s = status.lock().unwrap();
+                        if *s == "grey" {
+                            *s = "green".into();
+                        }
+                    }
+                    ok(json!({"result": true}))
+                }
+                _ => ok(json!({"result": {}})), // index creation
             }
         }
     });
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-    (format!("http://{addr}"), store)
+    (format!("http://{addr}"), store, status)
 }
 
 /// Every point id stored across the fake's collections.

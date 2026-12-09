@@ -95,6 +95,10 @@ pub struct EmbeddingCfg {
     /// conservative per-character estimate) stays under 85% of this. Env:
     /// DA_EMBED_CONTEXT_TOKENS.
     pub context_tokens: usize,
+    /// After a bulk load, how long `embed` waits for Qdrant to finish
+    /// building the index before it exits (indexing continues in Qdrant
+    /// either way; search works meanwhile). Env: DA_EMBED_INDEX_WAIT_SECS.
+    pub index_wait_secs: u64,
     /// Prefixes some embedding models expect (nomic-embed-text does).
     pub doc_prefix: String,
     pub query_prefix: String,
@@ -205,6 +209,7 @@ impl Default for EmbeddingCfg {
             max_text_chars: 6000,
             max_input_chars: 4000,
             context_tokens: 2048,
+            index_wait_secs: 60,
             // EmbeddingGemma 2 task prefixes.
             doc_prefix: "title: none | text: ".into(),
             query_prefix: "task: search result | query: ".into(),
@@ -332,6 +337,7 @@ impl Config {
         if let Ok(v) = std::env::var("DA_DATA_DIR") { cfg.data_dir = v.into(); }
         if let Ok(v) = std::env::var("DA_BIND") { cfg.server.bind = v; }
         if let Some(n) = std::env::var("DA_EMBED_MAX_CHARS").ok().and_then(|v| v.trim().parse::<usize>().ok()) { cfg.embedding.max_input_chars = n.max(16); }
+        if let Some(n) = std::env::var("DA_EMBED_INDEX_WAIT_SECS").ok().and_then(|v| v.trim().parse::<u64>().ok()) { cfg.embedding.index_wait_secs = n; }
         if let Some(n) = std::env::var("DA_EMBED_CONTEXT_TOKENS").ok().and_then(|v| v.trim().parse::<usize>().ok()) { cfg.embedding.context_tokens = n.max(16); }
         Ok(cfg)
     }

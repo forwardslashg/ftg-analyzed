@@ -155,12 +155,21 @@ impl Qdrant {
         Ok(v.pointer("/result/status").and_then(|s| s.as_str()).unwrap_or("unknown").to_string())
     }
 
+    /// Wait until the collection is green, at most `timeout`. Returns the last
+    /// status seen. "grey" means optimizations are pending but nothing will
+    /// start them until the next update, so they are triggered explicitly
+    /// (an empty optimizers_config PATCH) instead of waiting forever.
     pub async fn wait_green(&self, timeout: std::time::Duration) -> Result<String> {
         let t0 = std::time::Instant::now();
+        let mut triggered = false;
         loop {
             let s = self.status().await?;
-            if s == "green" || t0.elapsed() > timeout {
+            if s == "green" || t0.elapsed() >= timeout {
                 return Ok(s);
+            }
+            if s == "grey" && !triggered {
+                triggered = true;
+                Self::check(self.patch(self.c(""))?.json(&json!({"optimizers_config": {}})).send().await?).await?;
             }
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
