@@ -40,7 +40,7 @@ function Heatmap({ hm }: { hm: number[][] }) {
       <thead><tr><th />{Array.from({ length: 24 }, (_, h) => <th key={h}>{h % 3 === 0 ? h : ""}</th>)}</tr></thead>
       <tbody>
         {hm.map((row, d) => (
-          <tr key={d}><th>{DAYS[d]}</th>{row.map((n, h) => <td key={h} title={`${DAYS[d]} ${h}:00 — ${n}`} style={{ background: n ? `rgba(88,101,242,${0.15 + (0.85 * n) / m})` : undefined }} />)}</tr>
+          <tr key={d}><th>{DAYS[d]}</th>{row.map((n, h) => <td key={h} title={`${DAYS[d]} ${h}:00 — ${n}`} style={{ background: n ? `rgba(155,148,232,${0.12 + (0.78 * n) / m})` : undefined }} />)}</tr>
         ))}
       </tbody>
     </table>
@@ -78,11 +78,11 @@ export function StatsPanel({ guilds, initial, cloud }: { guilds: Guild[]; initia
         <label>Bucket <select value={bucket} onChange={(e) => setBucket(e.target.value)}><option value="">auto</option><option value="day">day</option><option value="week">week</option><option value="month">month</option></select></label>
         <span className="grow" />
         <ProviderSelect cloud={cloud} value={provider} onChange={setProvider} /><Badge provider={provider} />
-        <button onClick={narrate} disabled={busy || !s}>{busy ? "Writing…" : "✨ AI narrative"}</button>
+        <button onClick={narrate} disabled={busy || !s}>{busy ? "Writing…" : "Write a narrative"}</button>
       </div>
       <CloudWarning provider={provider} />
       {err && <div className="error inline-error">Couldn't update stats: {err}{s ? " Showing the previous results." : ""}</div>}
-      {!s && !err && <div className="muted center">Crunching…</div>}
+      {!s && !err && <div className="muted center">Counting…</div>}
       {narr && <div className="card"><div className="row"><Badge provider={narr.left ? narr.provider.replace(/^cloud:([^:]+).*/, "cloud:$1") : "local"} /><span className="muted small">{narr.provider}</span></div><Markdown text={narr.text} /></div>}
       {s && (
         <div className="stats-grid">

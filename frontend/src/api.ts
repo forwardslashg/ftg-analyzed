@@ -81,7 +81,80 @@ export const api = {
   settings: () => req<Settings>("GET", "/api/settings"),
   saveSettings: (patch: SettingsPatch) => req<Settings>("POST", "/api/settings", patch),
   cloudModels: (q: { provider?: string; q?: string; refresh?: boolean }) => req<CatalogResponse>("GET", `/api/cloud/models${qs(q)}`),
+  sumCancel: () => req<any>("POST", "/api/summarizer/cancel"),
+  sumQueue: () => req<{ queue: QueueRow[] }>("GET", "/api/summarizer/queue"),
+  sumQueueAll: () => req<{ added: number }>("POST", "/api/summarizer/queue/all"),
+  sumQueueOrder: (channels: string[]) => req<any>("POST", "/api/summarizer/queue/order", { channels }),
+  sumQueueHold: (channel: string, held: boolean) => req<any>("POST", "/api/summarizer/queue/hold", { channel, held }),
+  sumUpgrade: () => req<{ requeued: number }>("POST", "/api/summarizer/upgrade"),
+  conversations: () => req<{ conversations: Conversation[] }>("GET", "/api/conversations"),
+  conversation: (id: number) => req<{ id: number; messages: ConvMessage[] }>("GET", `/api/conversations/${id}`),
+  renameConversation: (id: number, title: string) => req<any>("POST", `/api/conversations/${id}`, { title }),
+  deleteConversation: (id: number) => req<any>("DELETE", `/api/conversations/${id}`),
+  feedback: (messageId: number, value: number) => req<any>("POST", `/api/conversations/messages/${messageId}/feedback`, { value }),
+  askCancel: (run: string) => req<{ cancelled: boolean }>("POST", `/api/ask/cancel/${encodeURIComponent(run)}`),
 };
+
+export type QueueRow = { channel_id: string; channel_name: string; guild_name: string; position?: number | null; held: boolean; total: number; done: number; pending: number; running: number; errors: number; eta_secs?: number | null };
+export type Conversation = { id: number; title: string; mode?: string | null; created_at: number; updated_at: number; messages: number };
+export type Step = { n: number; action: string; label: string; args: any; thought?: string; result?: string; done: boolean };
+export type ConvMessage = { id: number; role: "user" | "assistant"; content: string; mode?: string | null; provider?: string | null; sources: Source[]; steps: Step[]; thinking?: string | null; feedback?: number | null; stopped: boolean; elapsed_ms?: number | null; created_at: number };
+export type SumData = {
+  overview: string; topics: { title: string; detail: string }[]; events: { what: string; msg?: number | null }[];
+  people: { name: string; said: string }[]; quotes: { msg: number; author: string; text: string }[]; tone: string;
+  fallback?: boolean; trivial?: boolean; messages?: number;
+};
+export type AskEvent =
+  | { type: "meta"; mode: string; provider: string; left_machine: boolean; model: string; conversation_id?: number | null; run_id: string }
+  | { type: "plan"; text: string }
+  | { type: "step"; step: Step }
+  | { type: "thinking"; text: string }
+  | { type: "token"; text: string }
+  | { type: "sources"; sources: Source[] }
+  | { type: "warning"; text: string }
+  | { type: "done"; answer: string; sources: Source[]; steps: Step[]; elapsed_ms: number; message_id?: number | null; stopped: boolean }
+  | { type: "error"; message: string };
+export type AskStreamBody = { question: string; mode: "fast" | "smart"; filters: Filters; provider: string; confirm_cloud: boolean; conversation_id?: number | null; regenerate?: boolean };
+
+/** Parses server-sent events out of a growing text buffer; returns the unparsed rest. */
+export function parseSse(buf: string, on: (e: AskEvent) => void): string {
+  let i: number;
+  while ((i = buf.indexOf("\n\n")) >= 0) {
+    const block = buf.slice(0, i);
+    buf = buf.slice(i + 2);
+    let data = "";
+    for (const line of block.split("\n")) if (line.startsWith("data:")) data += line.slice(5).trimStart();
+    if (!data) continue;
+    try { on(JSON.parse(data) as AskEvent); } catch { /* keep-alive or partial */ }
+  }
+  return buf;
+}
+
+/** Streams an Ask (POST + SSE). Resolves with the conversation and run ids once the stream ends. */
+export async function streamAsk(body: AskStreamBody, on: (e: AskEvent) => void, signal?: AbortSignal): Promise<{ conversation?: number; run?: string }> {
+  const r = await fetch("/api/ask/stream", {
+    method: "POST", headers: { "x-da-client": "1", "content-type": "application/json" }, body: JSON.stringify(body),
+    credentials: "same-origin", referrerPolicy: "no-referrer", signal,
+  });
+  if (!r.ok) {
+    const t = await r.text();
+    let msg = t;
+    try { msg = JSON.parse(t).error ?? t; } catch { /* text */ }
+    throw new ApiError(r.status, msg || r.statusText);
+  }
+  const ids = { conversation: Number(r.headers.get("x-da-conversation")) || undefined, run: r.headers.get("x-da-run") ?? undefined };
+  const reader = r.body?.getReader();
+  if (!reader) return ids;
+  const dec = new TextDecoder();
+  let buf = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf = parseSse(buf + dec.decode(value, { stream: true }).replace(/\r\n/g, "\n"), on);
+  }
+  parseSse(buf + "\n\n", on);
+  return ids;
+}
 
 export type SettingsProvider = { name: string; kind: string; model: string; base_url: string; api_key_env: string; key_configured: boolean };
 export type Settings = {

@@ -1,3 +1,4 @@
+import { X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api, type Channel, type CloudStatus, type Health, type PruneReport } from "../api";
 import { ModelSettings } from "./ModelSettings";
@@ -14,16 +15,18 @@ export function SettingsPanel({ health, cloud, channel, onChanged, onClose }: { 
     const load = () => api.embedStatus().then(setEmbed).catch(() => {});
     load();
     const t = setInterval(load, 3000);
-    return () => clearInterval(t);
+    const esc = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
+    window.addEventListener("keydown", esc);
+    return () => { clearInterval(t); window.removeEventListener("keydown", esc); };
   }, []);
   return (
     <div className="modal-back" onClick={onClose}>
       <div className="modal wide-modal" onClick={(e) => e.stopPropagation()}>
-        <div className="row"><h3 className="grow">Settings & status</h3><button onClick={onClose}>✕</button></div>
+        <div className="row"><h3 className="grow">Settings & status</h3><button className="icon-btn" aria-label="Close" title="Close (Esc)" onClick={onClose}><X size={16} strokeWidth={1.5} /></button></div>
         <section>
           <h4>Local services</h4>
-          <div>Ollama {health?.ollama.ok ? "🟢" : "🔴"} <span className="muted">{health?.ollama.url}</span> · chat <code>{health?.ollama.chat_model}</code> · embed <code>{health?.ollama.embed_model}</code></div>
-          <div>Qdrant {health?.qdrant.ok ? "🟢" : "🔴"} <span className="muted">{health?.qdrant.url}</span></div>
+          <div className="status"><span className={`sdot ${health?.ollama.ok ? "on" : "off"}`} />Ollama <span className="muted">{health?.ollama.url}</span> · chat <code>{health?.ollama.chat_model}</code> · embed <code>{health?.ollama.embed_model}</code></div>
+          <div className="status"><span className={`sdot ${health?.qdrant.ok ? "on" : "off"}`} />Qdrant <span className="muted">{health?.qdrant.url}</span></div>
         </section>
         <ModelSettings onSaved={onChanged} />
         <section>

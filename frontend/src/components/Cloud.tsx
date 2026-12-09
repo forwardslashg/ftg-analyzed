@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { TriangleAlert } from "lucide-react";
 import type { CloudStatus } from "../api";
 
 /** Provider picker. "local" is always first and the default. */
@@ -6,9 +7,9 @@ export function ProviderSelect({ cloud, value, onChange }: { cloud: CloudStatus 
   const usable = cloud?.enabled ? cloud.providers.filter((p) => p.key_configured) : [];
   return (
     <select className="provider-select" value={value} onChange={(e) => onChange(e.target.value)} aria-label="AI provider">
-      <option value="local">🖥 Local (Ollama)</option>
+      <option value="local">Local (Ollama)</option>
       {usable.map((p) => (
-        <option key={p.name} value={`cloud:${p.name}`}>☁ Cloud: {p.name} ({p.model})</option>
+        <option key={p.name} value={`cloud:${p.name}`}>Cloud: {p.name} ({p.model})</option>
       ))}
     </select>
   );
@@ -24,7 +25,7 @@ export function CloudWarning({ provider }: { provider: string }) {
   if (!provider.startsWith("cloud:")) return null;
   return (
     <div className="cloud-warning" role="alert">
-      ⚠ Text will leave this machine: the matching messages/summaries from <b>opted-in chats only</b> are sent to <b>{provider.slice(6)}</b>. You will be asked to confirm each request.
+      <TriangleAlert size={16} strokeWidth={1.5} aria-hidden /> <span>Text will leave this machine: the matching messages/summaries from <b>opted-in chats only</b> are sent to <b>{provider.slice(6)}</b>. You will be asked to confirm each request.</span>
     </div>
   );
 }

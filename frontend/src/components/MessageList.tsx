@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { ArrowDown, Copy, CornerDownRight, Paperclip, Pin } from "lucide-react";
 import { api, displayName, fmtDayHeader, fmtDiscord, fmtFull, fmtTime, type Message } from "../api";
 import { Markdown } from "../markdown";
 import { useMdCtx } from "../mdctx";
@@ -41,7 +42,7 @@ function Attachment({ a, m, idx, loadRemote }: { a: any; m: Message; idx: number
   const kb = a.fileSizeBytes ? ` · ${Math.round(a.fileSizeBytes / 1024)} KB` : "";
   return (
     <div className="att-file" title={loadRemote ? "" : "Remote media is not loaded (privacy). Enable media.load_remote to show it."}>
-      📎 <span>{name}</span><span className="muted">{kb}{!a.localPath && !loadRemote ? " · not loaded" : ""}</span>
+      <Paperclip size={16} strokeWidth={1.5} aria-hidden /> <span>{name}</span><span className="muted">{kb}{!a.localPath && !loadRemote ? " · not loaded" : ""}</span>
     </div>
   );
 }
@@ -74,8 +75,8 @@ export function MessageRow({ m, grouped, highlight, loadRemote, onJump }: { m: M
         </div>
       )}
       <div className="msg-toolbar" role="toolbar" aria-label="Message actions">
-        <button type="button" title="Copy text" onClick={() => navigator.clipboard?.writeText(m.content).catch(() => {})}>⧉</button>
-        {onJump && <button type="button" title="Jump to message" onClick={() => onJump(m.rowid)}>↪</button>}
+        <button type="button" title="Copy text" aria-label="Copy text" onClick={() => navigator.clipboard?.writeText(m.content).catch(() => {})}><Copy size={16} strokeWidth={1.5} /></button>
+        {onJump && <button type="button" title="Jump to message" aria-label="Jump to message" onClick={() => onJump(m.rowid)}><CornerDownRight size={16} strokeWidth={1.5} /></button>}
       </div>
       <div className="msg-main">
         <div className="msg-gutter">
@@ -87,7 +88,7 @@ export function MessageRow({ m, grouped, highlight, loadRemote, onJump }: { m: M
               <span className="author" style={{ color: m.author.color && /^#[0-9a-f]{6}$/i.test(m.author.color) ? m.author.color : undefined }}>{name}</span>
               {m.author.is_bot && <span className="bot-tag">BOT</span>}
               <span className="ts" title={fmtFull(m.ts)}>{fmtDiscord(m.ts)}</span>
-              {m.is_pinned && <span className="pin" title="Pinned">📌</span>}
+              {m.is_pinned && <span className="pin" title="Pinned"><Pin size={12} strokeWidth={1.5} /></span>}
             </div>
           )}
           {m.content && <div className="content"><Markdown text={m.content} ctx={ctx} />{m.ts_edited ? <span className="edited" title={fmtFull(m.ts_edited)}> (edited)</span> : null}</div>}
@@ -115,30 +116,70 @@ export function groupedFlags(ms: Message[]): boolean[] {
   });
 }
 
-export function MessageList({ channelId, jumpTo, loadRemote, onJump }: { channelId: string; jumpTo?: number | null; loadRemote: boolean; onJump: (rowid: number) => void }) {
+export type JumpTarget = { rowid: number; n: number };
+export type DateTarget = { ts: number; n: number };
+
+/** Message stream. `jump` loads the page around a message (also one that is
+ *  not loaded yet), scrolls it to the middle and flashes it; `jumpDate` opens
+ *  the first message on or after a time. A new `n` re-runs the same jump. */
+export function MessageList({ channelId, jump, jumpDate, loadRemote, onJump }: { channelId: string; jump?: JumpTarget | null; jumpDate?: DateTarget | null; loadRemote: boolean; onJump: (rowid: number) => void }) {
   const [msgs, setMsgs] = useState<Message[]>([]);
   const [loading, setLoading] = useState(false);
   const [atStart, setAtStart] = useState(false);
   const [atEnd, setAtEnd] = useState(true);
   const [err, setErr] = useState<string | null>(null);
+  const [lit, setLit] = useState<number | null>(null);
   const box = useRef<HTMLDivElement>(null);
   const keep = useRef<{ h: number; top: number } | null>(null);
+  const jumpTo = jump?.rowid ?? null;
 
+  const show = useCallback((rowid: number | null, top = false) => {
+    requestAnimationFrame(() => {
+      const el = rowid ? document.getElementById(`m-${rowid}`) : null;
+      if (el) el.scrollIntoView({ block: top ? "start" : "center" });
+      else if (box.current) box.current.scrollTop = top ? 0 : box.current.scrollHeight;
+    });
+  }, []);
+
+  // Open the chat, or jump inside it. A message already on screen is just
+  // scrolled to; anything else loads the page around it.
   useEffect(() => {
     let dead = false;
-    setMsgs([]); setErr(null); setAtStart(false);
+    setErr(null);
+    if (jumpTo && msgs.some((m) => m.rowid === jumpTo) && msgs[0]?.channel_id === channelId) {
+      setLit(jumpTo);
+      show(jumpTo);
+      return;
+    }
+    setMsgs([]); setAtStart(false);
     const q = jumpTo ? { around: jumpTo, limit: 100 } : { limit: 100 };
     api.messages(channelId, q).then((m) => {
       if (dead) return;
       setMsgs(m); setAtStart(m.length < (jumpTo ? 50 : 100)); setAtEnd(!jumpTo);
-      requestAnimationFrame(() => {
-        const el = jumpTo ? document.getElementById(`m-${jumpTo}`) : null;
-        if (el) el.scrollIntoView({ block: "center" });
-        else if (box.current) box.current.scrollTop = box.current.scrollHeight;
-      });
+      setLit(jumpTo);
+      show(jumpTo);
     }).catch((e) => setErr(String(e.message || e)));
     return () => { dead = true; };
-  }, [channelId, jumpTo]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [channelId, jumpTo, jump?.n]);
+
+  useEffect(() => {
+    if (!jumpDate) return;
+    let dead = false;
+    setMsgs([]); setErr(null);
+    api.messages(channelId, { after_ts: jumpDate.ts - 1, after_rowid: 0, limit: 100 }).then(async (m) => {
+      if (dead) return;
+      if (!m.length) {
+        // Nothing after that date: show the end of the chat.
+        const last = await api.messages(channelId, { limit: 100 });
+        if (dead) return;
+        setMsgs(last); setAtStart(last.length < 100); setAtEnd(true); setLit(null); show(null);
+        return;
+      }
+      setMsgs(m); setAtStart(false); setAtEnd(m.length < 100); setLit(m[0].rowid); show(m[0].rowid, true);
+    }).catch((e) => setErr(String(e.message || e)));
+    return () => { dead = true; };
+  }, [channelId, jumpDate?.ts, jumpDate?.n]);
 
   const loadOlder = useCallback(async () => {
     if (loading || atStart || !msgs.length) return;
@@ -161,6 +202,10 @@ export function MessageList({ channelId, jumpTo, loadRemote, onJump }: { channel
     setLoading(false);
   }, [loading, atEnd, msgs, channelId]);
 
+  const toPresent = () => {
+    api.messages(channelId, { limit: 100 }).then((m) => { setMsgs(m); setAtStart(m.length < 100); setAtEnd(true); setLit(null); show(null); });
+  };
+
   useLayoutEffect(() => {
     if (keep.current && box.current) {
       box.current.scrollTop = box.current.scrollHeight - keep.current.h + keep.current.top;
@@ -178,7 +223,7 @@ export function MessageList({ channelId, jumpTo, loadRemote, onJump }: { channel
   const flags = groupedFlags(msgs);
   let lastDay = "";
   return (
-    <div className="messages" ref={box} onScroll={onScroll}>
+    <div className="messages" ref={box} onScroll={onScroll} data-testid="messages">
       {err && <div className="error">{err}</div>}
       {atStart && msgs.length > 0 && <div className="channel-start">This is the start of the exported history.</div>}
       {loading && <div className="muted center">Loading…</div>}
@@ -189,11 +234,14 @@ export function MessageList({ channelId, jumpTo, loadRemote, onJump }: { channel
         return (
           <div key={m.rowid}>
             {divider && <div className="day-divider"><span>{fmtDayHeader(m.ts)}</span></div>}
-            <MessageRow m={m} grouped={flags[i] && !divider} highlight={m.rowid === jumpTo} loadRemote={loadRemote} onJump={onJump} />
+            <MessageRow m={m} grouped={flags[i] && !divider} highlight={m.rowid === lit} loadRemote={loadRemote} onJump={onJump} />
           </div>
         );
       })}
       {!msgs.length && !err && <div className="muted center">No messages.</div>}
+      {!atEnd && msgs.length > 0 && (
+        <div className="jump-present"><button type="button" onClick={toPresent}><ArrowDown size={16} strokeWidth={1.5} /> Jump to present</button></div>
+      )}
     </div>
   );
 }
