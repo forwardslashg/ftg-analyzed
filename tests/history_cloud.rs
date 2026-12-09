@@ -208,7 +208,7 @@ fn migration_v7_adds_scope_column_to_existing_v6() {
     let db = discord_analyzer::db::Db::open(&path).unwrap();
     let c = db.conn().unwrap();
     let v: String = c.query_row("SELECT value FROM meta WHERE key='schema_version'", [], |r| r.get(0)).unwrap();
-    assert_eq!(v, "9");
+    assert_eq!(v, "10");
     let cols: Vec<String> = c.prepare("PRAGMA table_info(conv_messages)").unwrap().query_map([], |r| r.get(1)).unwrap().collect::<Result<_, _>>().unwrap();
     assert!(cols.iter().any(|x| x == "scope_json"));
 }

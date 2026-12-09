@@ -235,3 +235,140 @@ async fn cancel_marks_the_summarizer_cancelled_until_resumed() {
     let s = st(&base).await;
     assert_eq!((s["status"]["paused"].as_bool(), s["cancelled"].as_bool()), (Some(false), Some(false)));
 }
+
+// ---------- NEW-1: a failed regenerate keeps the previous answer ----------
+
+async fn conv_rows(base: &str, conv: i64) -> Vec<Value> {
+    let c: Value = reqwest::get(format!("{base}/api/conversations/{conv}")).await.unwrap().json().await.unwrap();
+    c["messages"].as_array().cloned().unwrap_or_default()
+}
+
+/// A server whose local mock works and whose cloud endpoint is unreachable.
+async fn serve_cloud_down() -> (tempfile::TempDir, String, discord_analyzer::db::Db) {
+    let (d, mut cfg, db) = setup();
+    let (addr, _) = mock_ollama::spawn_with("127.0.0.1:0", MockOptions::default()).await.unwrap();
+    cfg.ollama.url = format!("http://{addr}");
+    cfg.qdrant.url = "http://127.0.0.1:1".into();
+    cfg.server.frontend_dir = d.path().join("dist");
+    std::fs::create_dir_all(&cfg.server.frontend_dir).unwrap();
+    std::fs::write(cfg.server.frontend_dir.join("index.html"), "<html>app</html>").unwrap();
+    cfg.cloud.enabled = true;
+    for pr in cfg.cloud.providers.values_mut() {
+        pr.base_url = "http://127.0.0.1:1".into();
+    }
+    cfg.cloud.keys.insert("featherless".into(), discord_analyzer::llm::secret::Secret::new("fl-test-key".into()));
+    import_paths(&db, &[fixtures().join("tiny.json")]);
+    {
+        let c = db.conn().unwrap();
+        let ids: Vec<String> = c.prepare("SELECT id FROM channels").unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+        for id in ids {
+            discord_analyzer::privacy::set_opt_in(&c, &id, true).unwrap();
+        }
+    }
+    let embed = EmbedHandle::default();
+    let st = server::AppState { base: Arc::new(cfg.clone()), db: db.clone(), summ: Summarizer::new(cfg, db.clone(), embed.active.clone()), embed };
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, server::router(st)).await.unwrap() });
+    (d, base, db)
+}
+
+#[tokio::test]
+async fn failed_regenerate_keeps_the_previous_answer() {
+    let (_d, base, _db) = serve_cloud_down().await;
+    let resp = post(&base, "/api/ask/stream", json!({"question": "ramen?", "mode": "fast"})).await;
+    let conv: i64 = resp.headers()["x-da-conversation"].to_str().unwrap().parse().unwrap();
+    let ev = sse(resp).await;
+    assert!(ev.iter().any(|(n, _)| n == "done"), "{ev:?}");
+    let before = conv_rows(&base, conv).await;
+    assert_eq!(before.len(), 2, "{before:?}");
+    let ev = sse(post(&base, "/api/ask/stream", json!({"question": "", "mode": "fast", "provider": "cloud", "confirm_cloud": true, "regenerate": true, "conversation_id": conv})).await).await;
+    assert!(ev.iter().any(|(n, _)| n == "error"), "{ev:?}");
+    let after = conv_rows(&base, conv).await;
+    assert_eq!(after, before, "the old answer stays exactly as it was");
+}
+
+#[tokio::test]
+async fn stopped_regenerate_keeps_the_partial_as_the_new_answer() {
+    let (_d, base, db) = serve_with(MockOptions { token_ms: 150.0, output_tokens: Some(40), ..Default::default() }).await;
+    let resp = post(&base, "/api/ask/stream", json!({"question": "ramen?", "mode": "fast"})).await;
+    let conv: i64 = resp.headers()["x-da-conversation"].to_str().unwrap().parse().unwrap();
+    sse(resp).await;
+    db.conn().unwrap().execute("UPDATE conv_messages SET content='OLD ANSWER' WHERE conversation_id=?1 AND role='assistant'", [conv]).unwrap();
+    let mut resp = post(&base, "/api/ask/stream", json!({"question": "", "mode": "fast", "regenerate": true, "conversation_id": conv})).await;
+    let run = resp.headers()["x-da-run"].to_str().unwrap().to_string();
+    let mut buf = String::new();
+    while let Some(c) = resp.chunk().await.unwrap() {
+        buf.push_str(&String::from_utf8_lossy(&c));
+        if buf.matches("event: token").count() >= 2 { break; }
+    }
+    post(&base, &format!("/api/ask/cancel/{run}"), json!({})).await;
+    while let Some(c) = resp.chunk().await.unwrap() {
+        buf.push_str(&String::from_utf8_lossy(&c));
+    }
+    let rows = conv_rows(&base, conv).await;
+    assert_eq!(rows.len(), 2, "one question, one answer: {rows:?}");
+    let a = &rows[1];
+    assert_eq!(a["role"], "assistant");
+    assert_eq!(a["stopped"], true);
+    let text = a["content"].as_str().unwrap();
+    assert!(!text.trim().is_empty() && text != "OLD ANSWER", "{text}");
+}
+
+#[tokio::test]
+async fn successful_regenerate_replaces_the_old_answer() {
+    let (_d, base, _db) = serve_with(MockOptions::default()).await;
+    let resp = post(&base, "/api/ask/stream", json!({"question": "ramen?", "mode": "fast"})).await;
+    let conv: i64 = resp.headers()["x-da-conversation"].to_str().unwrap().parse().unwrap();
+    sse(resp).await;
+    let old_id = conv_rows(&base, conv).await[1]["id"].as_i64().unwrap();
+    let ev = sse(post(&base, "/api/ask/stream", json!({"question": "", "mode": "fast", "regenerate": true, "conversation_id": conv})).await).await;
+    assert!(ev.iter().any(|(n, _)| n == "done"), "{ev:?}");
+    let rows = conv_rows(&base, conv).await;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[1]["id"].as_i64(), Some(old_id), "the new answer takes the old row's place");
+}
+
+// ---------- N-2: consistent missing-id handling ----------
+
+#[tokio::test]
+async fn missing_id_codes_and_messages_are_consistent() {
+    let (_d, base, db) = serve_with(MockOptions::default()).await;
+    let r = reqwest::get(format!("{base}/api/summaries/item?channel=500&level=day&period=1999-01-01")).await.unwrap();
+    assert_eq!(r.status(), 404);
+    let t = r.text().await.unwrap();
+    assert!(!t.contains("Query returned no rows"), "{t}");
+    let r = reqwest::get(format!("{base}/api/media/999999/0")).await.unwrap();
+    assert_eq!(r.status(), 404);
+    let t = r.text().await.unwrap();
+    assert!(!t.contains("Query returned no rows"), "{t}");
+    let cl = reqwest::Client::new();
+    let r = cl.post(format!("{base}/api/conversations/99999")).header("x-da-client", "1").json(&json!({"title": "x"})).send().await.unwrap();
+    assert_eq!(r.status(), 404);
+    let r = cl.post(format!("{base}/api/conversations/messages/999999/feedback")).header("x-da-client", "1").json(&json!({"value": 1})).send().await.unwrap();
+    assert_eq!(r.status(), 404, "{}", r.text().await.unwrap());
+    // Delete stays idempotent (see conv_delete).
+    let r = cl.delete(format!("{base}/api/conversations/99999")).header("x-da-client", "1").send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    // Existing conversation without an answer.
+    let resp = post(&base, "/api/ask/stream", json!({"question": "ramen?", "mode": "fast"})).await;
+    let conv: i64 = resp.headers()["x-da-conversation"].to_str().unwrap().parse().unwrap();
+    sse(resp).await;
+    db.conn().unwrap().execute("DELETE FROM conv_messages WHERE conversation_id=?1 AND role='assistant'", [conv]).unwrap();
+    let r = post(&base, "/api/ask/stream", json!({"question": "", "regenerate": true, "conversation_id": conv})).await;
+    assert_eq!(r.status(), 409);
+    assert!(r.text().await.unwrap().contains("Nothing to regenerate"));
+}
+
+#[tokio::test]
+async fn smart_plan_is_saved_and_returned_in_history() {
+    let (_d, base, _db) = serve_with(MockOptions::default()).await;
+    let resp = post(&base, "/api/ask/stream", json!({"question": "ramen?", "mode": "smart"})).await;
+    let conv: i64 = resp.headers()["x-da-conversation"].to_str().unwrap().parse().unwrap();
+    let ev = sse(resp).await;
+    let plan = ev.iter().find(|(n, _)| n == "plan").map(|(_, d)| d["text"].as_str().unwrap_or("").to_string());
+    let rows = conv_rows(&base, conv).await;
+    let a = rows.iter().find(|m| m["role"] == "assistant").unwrap();
+    assert!(plan.as_deref().is_some_and(|p| !p.trim().is_empty()), "smart run sent a plan: {ev:?}");
+    assert_eq!(a["plan"].as_str().map(|s| s.to_string()), plan, "{rows:?}");
+}

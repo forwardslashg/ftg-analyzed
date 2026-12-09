@@ -24,7 +24,7 @@ export function fromMessages(ms: ConvMessage[]): Turn[] {
   return ms.map((m) => ({
     ...blank(m.role, m.content), id: m.id, mode: (m.mode as Mode) ?? "fast", provider: m.provider ?? undefined, left: m.provider?.startsWith("cloud:"),
     steps: m.steps ?? [], sources: m.sources ?? [], thinking: m.thinking ?? "", feedback: m.feedback, stopped: m.stopped, elapsed: m.elapsed_ms,
-    warnings: m.warnings ?? [],
+    warnings: m.warnings ?? [], plan: m.plan ?? undefined,
   }));
 }
 
@@ -65,6 +65,8 @@ export function ThinkingBlock({ t }: { t: Turn }) {
   const doneSteps = t.steps.filter((s) => s.done && s.action !== "answer").length;
   const secs = t.elapsed ? (t.elapsed / 1000).toFixed(1) : null;
   const label = live ? "Thinking…" : `Thought${secs ? ` for ${secs}s` : ""}${doneSteps ? ` · ${doneSteps} ${doneSteps === 1 ? "step" : "steps"}` : ""}`;
+  // Nothing to show (e.g. Smart stopped before its first step): no block.
+  if (!t.plan && !t.steps.length && !t.thinking.trim()) return null;
   return (
     <div className="thinking" data-testid="thinking">
       <button type="button" className={`thinking-toggle ${isOpen ? "open" : ""}`} aria-expanded={isOpen} onClick={() => setOpen(!isOpen)}>
@@ -207,6 +209,17 @@ export function AskPanel({ guilds, initial, openChannel, cloud, onJump, onOpenSu
     if (!ok) return;
     setErr(null); setBusy(true); stick.current = true;
     const ai: Turn = { ...blank("assistant"), mode, streaming: true, started: Date.now() };
+    // Regenerate: the server keeps the old answer until the new one is saved;
+    // keep a copy so the screen can show it again if this run fails.
+    const prevAnswer = regenerate ? turns.filter((t) => t.role === "assistant").slice(-1)[0] : undefined;
+    let runError: string | undefined;
+    const restorePrev = () => {
+      if (prevAnswer) setTurns((ts) => {
+        const last = ts[ts.length - 1];
+        if (last?.role !== "assistant" || last.content.trim()) return ts;
+        return [...ts.slice(0, -1), { ...prevAnswer, streaming: false, error: runError ?? last.error }];
+      });
+    };
     setTurns((ts) => {
       const base = regenerate && ts[ts.length - 1]?.role === "assistant" ? ts.slice(0, -1) : ts;
       return regenerate ? [...base, ai] : [...base, blank("user", question), ai];
@@ -222,10 +235,14 @@ export function AskPanel({ guilds, initial, openChannel, cloud, onJump, onOpenSu
           if (e.conversation_id && conv.current !== e.conversation_id) { conv.current = e.conversation_id; onConversation?.(e.conversation_id); }
         }
         patchLast((t) => applyEvent(t, e));
+        if (e.type === "error") { runError = e.message; restorePrev(); }
+        // Stopped regenerate with nothing streamed: the old answer stays.
+        if (e.type === "done" && e.stopped && regenerate && !e.answer.trim()) restorePrev();
       }, ac.signal);
     } catch (x: any) {
-      if (x?.name === "AbortError") patchLast((t) => ({ ...t, streaming: false, stopped: true }));
+      if (x?.name === "AbortError") { patchLast((t) => ({ ...t, streaming: false, stopped: true })); if (regenerate) restorePrev(); }
       else {
+        if (regenerate) restorePrev();
         patchLast((t) => ({ ...t, streaming: false, error: x.message }));
         // Refused before anything was saved (e.g. cloud not allowed): drop the empty turn.
         if (!regenerate) setTurns((ts) => (ts.length >= 2 && !ts[ts.length - 1].content ? ts.slice(0, -2) : ts));

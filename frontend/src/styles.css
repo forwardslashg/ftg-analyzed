@@ -365,3 +365,4 @@ button.linklike { background: none; border: none; color: var(--accent); text-dec
 .chips .clear-all { border-style: dashed; }
 /* Copy feedback */
 .ai-actions .copied { color: var(--green, #23a55a); }
+.sum-view .md-line, .sum-view .md-quote, .sum-view .md-li { display: inline; }

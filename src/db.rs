@@ -244,6 +244,15 @@ fn migrate(c: &Connection) -> Result<()> {
         v = 9;
         set_schema_version(c, v)?;
     }
+    // v10: the Smart "Plan:" line of an Ask answer, so it is shown again when
+    // the conversation is reopened from history.
+    if v < 10 {
+        if !has_column(c, "conv_messages", "plan")? {
+            c.execute_batch("ALTER TABLE conv_messages ADD COLUMN plan TEXT;")?;
+        }
+        v = 10;
+        set_schema_version(c, v)?;
+    }
     Ok(())
 }
 

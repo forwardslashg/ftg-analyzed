@@ -33,6 +33,8 @@ pub struct ConvMessage {
     pub created_at: i64,
     /// Notices shown with this answer (e.g. earlier turns left out).
     pub warnings: Vec<String>,
+    /// Smart plan line.
+    pub plan: Option<String>,
 }
 
 pub fn title_from(q: &str) -> String {
@@ -69,7 +71,7 @@ pub fn list(c: &Connection) -> Result<Vec<Conversation>> {
 
 pub fn messages(c: &Connection, id: i64) -> Result<Vec<ConvMessage>> {
     let mut st = c.prepare(
-        "SELECT id, role, content, mode, provider, sources_json, steps_json, thinking, feedback, stopped, elapsed_ms, created_at, warnings_json
+        "SELECT id, role, content, mode, provider, sources_json, steps_json, thinking, feedback, stopped, elapsed_ms, created_at, warnings_json, plan
          FROM conv_messages WHERE conversation_id=?1 ORDER BY id",
     )?;
     let js = |s: Option<String>| s.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Array(vec![]));
@@ -89,6 +91,7 @@ pub fn messages(c: &Connection, id: i64) -> Result<Vec<ConvMessage>> {
                 elapsed_ms: r.get(10)?,
                 created_at: r.get(11)?,
                 warnings: r.get::<_, Option<String>>(12)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
+                plan: r.get(13)?,
             })
         })?
         .collect::<Result<_, _>>()?;
@@ -200,28 +203,58 @@ pub fn add_user(c: &Connection, conv: i64, content: &str, mode: &str) -> Result<
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn add_assistant(c: &Connection, conv: i64, content: &str, mode: &str, provider: &str, sources: &Value, steps: &Value, thinking: &str, stopped: bool, elapsed_ms: u64, scope: &Value, warnings: &[String]) -> Result<i64> {
-    c.execute(
-        "INSERT INTO conv_messages(conversation_id, role, content, mode, provider, sources_json, steps_json, thinking, stopped, elapsed_ms, created_at, scope_json, warnings_json)
-         VALUES(?1,'assistant',?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
-        params![conv, content, mode, provider, sources.to_string(), steps.to_string(), thinking, stopped as i64, elapsed_ms as i64, now_ms(), scope.to_string(), serde_json::to_string(warnings).unwrap_or_else(|_| "[]".into())],
-    )?;
-    let id = c.last_insert_rowid();
+pub fn add_assistant(c: &Connection, conv: i64, content: &str, mode: &str, provider: &str, sources: &Value, steps: &Value, thinking: &str, stopped: bool, elapsed_ms: u64, scope: &Value, warnings: &[String], plan: Option<&str>) -> Result<i64> {
+    let id = insert_assistant(c, conv, content, mode, provider, sources, steps, thinking, stopped, elapsed_ms, scope, warnings, plan)?;
     c.execute("UPDATE conversations SET updated_at=?2 WHERE id=?1", params![conv, now_ms()])?;
     Ok(id)
 }
 
+fn insert_assistant(c: &Connection, conv: i64, content: &str, mode: &str, provider: &str, sources: &Value, steps: &Value, thinking: &str, stopped: bool, elapsed_ms: u64, scope: &Value, warnings: &[String], plan: Option<&str>) -> Result<i64> {
+    c.execute(
+        "INSERT INTO conv_messages(conversation_id, role, content, mode, provider, sources_json, steps_json, thinking, stopped, elapsed_ms, created_at, scope_json, warnings_json, plan)
+         VALUES(?1,'assistant',?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+        params![conv, content, mode, provider, sources.to_string(), steps.to_string(), thinking, stopped as i64, elapsed_ms as i64, now_ms(), scope.to_string(), serde_json::to_string(warnings).unwrap_or_else(|_| "[]".into()), plan],
+    )?;
+    Ok(c.last_insert_rowid())
+}
+
 /// For "regenerate": drop the last answer; returns the question it answered.
-pub fn pop_last_answer(c: &Connection, conv: i64) -> Result<Option<String>> {
+/// Regenerate: the last answered question and the id of its current answer.
+/// Nothing is deleted here; the old answer stays until the new one is saved
+/// (see `swap_answer`), so a failed regenerate loses nothing.
+pub fn last_answered(c: &Connection, conv: i64) -> Result<Option<(String, i64)>> {
     let last: Option<(i64, String)> = c
         .query_row("SELECT id, role FROM conv_messages WHERE conversation_id=?1 ORDER BY id DESC LIMIT 1", [conv], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
-    if let Some((id, role)) = last {
-        if role == "assistant" {
-            c.execute("DELETE FROM conv_messages WHERE id=?1", [id])?;
-        }
+    let Some((aid, role)) = last else { return Ok(None) };
+    if role != "assistant" {
+        return Ok(None);
     }
-    Ok(c.query_row("SELECT content FROM conv_messages WHERE conversation_id=?1 AND role='user' ORDER BY id DESC LIMIT 1", [conv], |r| r.get(0)).optional()?)
+    let q: Option<String> = c
+        .query_row("SELECT content FROM conv_messages WHERE conversation_id=?1 AND role='user' AND id<?2 ORDER BY id DESC LIMIT 1", params![conv, aid], |r| r.get(0))
+        .optional()?;
+    Ok(q.map(|q| (q, aid)))
+}
+
+/// Replace the old answer `old_id` with a new one, in one transaction: the
+/// new row takes the old row's id, so ids and their order stay as they were.
+/// If the old row is gone meanwhile, the new answer is appended.
+pub fn swap_answer(c: &mut Connection, conv: i64, old_id: i64, content: &str, mode: &str, provider: &str, sources: &Value, steps: &Value, thinking: &str, stopped: bool, elapsed_ms: u64, scope: &Value, warnings: &[String], plan: Option<&str>) -> Result<i64> {
+    let tx = c.transaction()?;
+    let n = tx.execute("DELETE FROM conv_messages WHERE id=?1 AND conversation_id=?2 AND role='assistant'", params![old_id, conv])?;
+    let id = if n == 1 {
+        tx.execute(
+            "INSERT INTO conv_messages(id, conversation_id, role, content, mode, provider, sources_json, steps_json, thinking, stopped, elapsed_ms, created_at, scope_json, warnings_json, plan)
+             VALUES(?1,?2,'assistant',?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+            params![old_id, conv, content, mode, provider, sources.to_string(), steps.to_string(), thinking, stopped as i64, elapsed_ms as i64, now_ms(), scope.to_string(), serde_json::to_string(warnings).unwrap_or_else(|_| "[]".into()), plan],
+        )?;
+        old_id
+    } else {
+        insert_assistant(&tx, conv, content, mode, provider, sources, steps, thinking, stopped, elapsed_ms, scope, warnings, plan)?
+    };
+    tx.execute("UPDATE conversations SET updated_at=?2 WHERE id=?1", params![conv, now_ms()])?;
+    tx.commit()?;
+    Ok(id)
 }
 
 pub fn rename(c: &Connection, id: i64, title: &str) -> Result<bool> {

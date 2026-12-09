@@ -360,7 +360,7 @@ async fn v3_migration_removes_stale_roots_and_skips_bad_roots() {
     // v3 rebuilt the roots once; later migrations (v4 embed_skip_model, v5
     // summarizer v2, v6 Ask history) run on top and must not redo it.
     let v: String = db2.conn().unwrap().query_row("SELECT value FROM meta WHERE key='schema_version'", [], |r| r.get(0)).unwrap();
-    assert_eq!(v, "9");
+    assert_eq!(v, "10");
     let r = reqwest::get(format!("{base}/api/media/{}/0", rowid_for(&db, "770"))).await.unwrap();
     assert_eq!(r.status(), 404, "stale root removed");
     set_local_path(&db, "770", &root.join("a_files/pic.png"));

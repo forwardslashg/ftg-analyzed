@@ -92,6 +92,8 @@ pub struct Outcome {
     pub scope: Value,
     /// Notices sent to the UI as warning events, stored with the answer.
     pub warnings: Vec<String>,
+    /// The Smart plan (first thought), stored so history shows it again.
+    pub plan: Option<String>,
 }
 
 fn emit(tx: &Sink, e: Event) {
@@ -645,6 +647,7 @@ impl Run<'_> {
             let args = v.get("args").cloned().filter(|a| a.is_object()).unwrap_or(json!({}));
             if !planned && !thought.is_empty() {
                 emit(&self.tx, Event::Plan { text: thought.clone() });
+                partial.plan = Some(thought.clone());
                 planned = true;
             }
             if action == "answer" {

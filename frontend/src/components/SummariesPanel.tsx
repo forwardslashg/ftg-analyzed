@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { ArrowUp, ChevronsUp, CirclePause, CirclePlay, ListOrdered, Pause, Play, RefreshCw, Square } from "lucide-react";
 import { api, fmtDayHeader, fmtDiscord, type QueueRow, type SumData } from "../api";
 import { Markdown } from "../markdown";
+import { useMdCtx } from "../mdctx";
 
 const I = { size: 16, strokeWidth: 1.5 } as const;
 
@@ -33,36 +34,37 @@ function MsgRef({ m, onJump }: { m: number; onJump?: (rowid: number) => void }) 
 
 /** Structured summary: overview, topics, key events, who said what, quotes (with jumps to the message), tone. */
 export function SummaryView({ data, title, meta, onJump }: { data: SumData; title: string; meta?: string; onJump?: (rowid: number) => void }) {
+  const md = useMdCtx();
   const Ref = ({ m }: { m?: number | null }) => (m ? <MsgRef m={m} onJump={onJump} /> : null);
   return (
     <article className="sum-view" data-testid="summary-view">
       <h2>{title}</h2>
       {meta && <div className="faint small num">{meta}</div>}
-      <p className="sum-overview">{data.overview}</p>
+      <p className="sum-overview"><Markdown text={data.overview} ctx={md} /></p>
       {data.fallback && <div className="warn small">The model did not return structured output for this period; this is its plain text.</div>}
       {data.topics.length > 0 && (
         <section><h4>Topics</h4>
-          <div className="sum-topics">{data.topics.map((t, i) => <div key={i} className="sum-topic"><b>{t.title}</b>{t.detail && <span className="muted small">{t.detail}</span>}</div>)}</div>
+          <div className="sum-topics">{data.topics.map((t, i) => <div key={i} className="sum-topic"><b>{t.title}</b>{t.detail && <span className="muted small"><Markdown text={t.detail} ctx={md} /></span>}</div>)}</div>
         </section>
       )}
       {data.events.length > 0 && (
         <section><h4>Key events</h4>
-          <ul className="sum-events">{data.events.map((e, i) => <li key={i}><span className="grow">{e.what}</span><Ref m={e.msg} /></li>)}</ul>
+          <ul className="sum-events">{data.events.map((e, i) => <li key={i}><span className="grow"><Markdown text={e.what} ctx={md} /></span><Ref m={e.msg} /></li>)}</ul>
         </section>
       )}
       {data.people.length > 0 && (
         <section><h4>Who said what</h4>
-          <ul className="sum-people">{data.people.map((p, i) => <li key={i}><b>{p.name}</b>{p.said && <span className="muted">{p.said}</span>}</li>)}</ul>
+          <ul className="sum-people">{data.people.map((p, i) => <li key={i}><b>{p.name}</b>{p.said && <span className="muted"><Markdown text={p.said} ctx={md} /></span>}</li>)}</ul>
         </section>
       )}
       {data.quotes.length > 0 && (
         <section><h4>Notable quotes</h4>
           {data.quotes.map((q, i) => (
-            <blockquote key={i} className="sum-quote">“{q.text}”<footer>{q.author}<Ref m={q.msg} /></footer></blockquote>
+            <blockquote key={i} className="sum-quote">“<Markdown text={q.text} ctx={md} />”<footer>{q.author}<Ref m={q.msg} /></footer></blockquote>
           ))}
         </section>
       )}
-      {data.tone && <section><h4>Tone</h4><div className="muted">{data.tone}</div></section>}
+      {data.tone && <section><h4>Tone</h4><div className="muted"><Markdown text={data.tone} ctx={md} /></div></section>}
     </article>
   );
 }

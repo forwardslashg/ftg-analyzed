@@ -299,7 +299,8 @@ async fn conversations_history_rename_delete_feedback_regenerate() {
     // Regenerate replaces the last answer, keeps the question.
     events(post(&r.base, "/api/ask/stream", json!({"question": "", "mode": "fast", "conversation_id": conv, "regenerate": true})).await).await;
     assert_eq!(count(&r.db, &format!("SELECT COUNT(*) FROM conv_messages WHERE conversation_id={conv}")), 4);
-    assert_eq!(count(&r.db, &format!("SELECT COUNT(*) FROM conv_messages WHERE id={last_answer}")), 0);
+    // The new answer takes the old row's id (atomic swap, NEW-1).
+    assert_eq!(count(&r.db, &format!("SELECT COUNT(*) FROM conv_messages WHERE id={last_answer} AND role='assistant'")), 1);
     // Rename and delete need the write header like every write.
     let no_header = client().post(format!("{}/api/conversations/{conv}", r.base)).json(&json!({"title": "x"})).send().await.unwrap();
     assert_eq!(no_header.status(), 403);

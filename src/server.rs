@@ -51,6 +51,15 @@ pub struct AppState {
 /// A requested row does not exist: HTTP 404 instead of 500.
 #[derive(Debug)]
 struct NotFound(String);
+/// Regenerate on a conversation that has no answer yet: HTTP 409.
+#[derive(Debug)]
+struct NothingToRegenerate;
+impl std::fmt::Display for NothingToRegenerate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Nothing to regenerate: this conversation has no answer yet.")
+    }
+}
+impl std::error::Error for NothingToRegenerate {}
 impl std::fmt::Display for NotFound {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
@@ -58,7 +67,10 @@ impl std::fmt::Display for NotFound {
 }
 impl std::error::Error for NotFound {}
 fn not_found(e: &anyhow::Error) -> bool {
-    e.downcast_ref::<NotFound>().is_some() || matches!(e.downcast_ref::<rusqlite::Error>(), Some(rusqlite::Error::QueryReturnedNoRows))
+    e.downcast_ref::<NotFound>().is_some() || is_no_rows(e)
+}
+fn is_no_rows(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| matches!(c.downcast_ref::<rusqlite::Error>(), Some(rusqlite::Error::QueryReturnedNoRows)))
 }
 
 pub struct ApiError {
@@ -86,6 +98,13 @@ impl IntoResponse for ApiError {
 }
 impl From<anyhow::Error> for ApiError {
     fn from(e: anyhow::Error) -> Self {
+        if let Some(n) = e.downcast_ref::<NothingToRegenerate>() {
+            return ApiError::new(StatusCode::CONFLICT, n.to_string());
+        }
+        if is_no_rows(&e) {
+            // Clean wording instead of SQLite's "Query returned no rows".
+            return ApiError::new(StatusCode::NOT_FOUND, "Not found.");
+        }
         if not_found(&e) {
             return ApiError::new(StatusCode::NOT_FOUND, format!("{e:#}"));
         }
@@ -537,7 +556,7 @@ async fn ask_stream(State(s): State<AppState>, Js(req): Js<crate::agent::StreamR
     }
     let db = s.db.clone();
     let (q2, cid, regen, mode2) = (req.question.clone(), req.conversation_id, req.regenerate, mode.clone());
-    let (conv_id, question, history, user_msg_id) = blocking(move || {
+    let (conv_id, question, history, user_msg_id, regen_old) = blocking(move || {
         let c = db.conn()?;
         let mut user_msg_id: Option<i64> = None;
         let id = match cid {
@@ -545,8 +564,13 @@ async fn ask_stream(State(s): State<AppState>, Js(req): Js<crate::agent::StreamR
             Some(_) => return Err(NotFound("conversation not found".into()).into()),
             None => conv::create(&c, &conv::title_from(&q2), &mode2)?,
         };
+        let mut regen_old: Option<i64> = None;
         let question = if regen {
-            conv::pop_last_answer(&c, id)?.ok_or_else(|| anyhow::anyhow!("nothing to regenerate"))?
+            // Keep the old answer in place; it is swapped for the new one only
+            // when the new one is saved (success or a user Stop).
+            let (q, aid) = conv::last_answered(&c, id)?.ok_or(NothingToRegenerate)?;
+            regen_old = Some(aid);
+            q
         } else {
             // Retry of a question whose answer failed (the last message is
             // that unanswered question): reuse it instead of saving it twice.
@@ -562,7 +586,11 @@ async fn ask_stream(State(s): State<AppState>, Js(req): Js<crate::agent::StreamR
         let mut h = conv::history(&c, id)?;
         // history() pairs answered questions only; the new question is not in it.
         h.retain(|t| !t.question.is_empty());
-        Ok((id, question, h, user_msg_id))
+        if regen_old.is_some() {
+            // The answer being regenerated is not earlier history.
+            h.pop();
+        }
+        Ok((id, question, h, user_msg_id, regen_old))
     })
     .await?;
     req.question = question;
@@ -597,10 +625,35 @@ async fn ask_stream(State(s): State<AppState>, Js(req): Js<crate::agent::StreamR
         };
         let elapsed = t0.elapsed().as_millis() as u64;
         let mut message_id = None;
-        if err.is_none() || !out.answer.is_empty() {
+        // Regenerate: the old answer is replaced only by a finished new answer
+        // or one the user stopped; an error keeps the old answer as it was.
+        // A regenerate stopped before anything was streamed keeps the old
+        // answer rather than replacing it with nothing.
+        let regen_empty_stop = regen_old.is_some() && out.stopped && out.answer.trim().is_empty();
+        if (err.is_none() && !regen_empty_stop) || (regen_old.is_none() && !out.answer.is_empty()) {
             let c = db.conn();
-            if let Ok(c) = c {
-                message_id = conv::add_assistant(
+            if let Ok(mut c) = c {
+                let plan = out.plan.as_deref();
+                message_id = if let Some(old_id) = regen_old {
+                    conv::swap_answer(
+                        &mut c,
+                        conv_id,
+                        old_id,
+                        &out.answer,
+                        req.mode.as_deref().unwrap_or("fast"),
+                        &out.provider,
+                        &json!(out.sources),
+                        &json!(out.steps),
+                        &out.thinking,
+                        out.stopped,
+                        elapsed,
+                        &out.scope,
+                        &out.warnings,
+                        plan,
+                    )
+                    .ok()
+                } else {
+                    conv::add_assistant(
                     &c,
                     conv_id,
                     &out.answer,
@@ -613,11 +666,13 @@ async fn ask_stream(State(s): State<AppState>, Js(req): Js<crate::agent::StreamR
                     elapsed,
                     &out.scope,
                     &out.warnings,
-                )
-                .ok();
+                    plan,
+                    )
+                    .ok()
+                };
             }
         }
-        if err.is_some() && message_id.is_none() {
+        if err.is_some() && message_id.is_none() && regen_old.is_none() {
             // Failed with no answer: drop the question saved for this run, so
             // the history does not fill with unanswered duplicates.
             if let (Some(uid), Ok(c)) = (user_msg_id, db.conn()) {
@@ -704,8 +759,15 @@ struct Rename {
 async fn conv_rename(State(s): State<AppState>, Path(id): Path<i64>, Js(b): Js<Rename>) -> R<Value> {
     let db = s.db.clone();
     let ok = blocking(move || crate::conversations::rename(&db.conn()?, id, &b.title)).await?;
+    if !ok {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "conversation not found"));
+    }
     Ok(Json(json!({"ok": ok})))
 }
+/// Deleting a conversation is idempotent on purpose: a missing id still
+/// returns 200 `{"ok": false}`, because the requested end state (no such
+/// conversation) already holds, and a retried or double-clicked delete should
+/// not surface an error.
 async fn conv_delete(State(s): State<AppState>, Path(id): Path<i64>) -> R<Value> {
     let db = s.db.clone();
     let ok = blocking(move || crate::conversations::delete(&db.conn()?, id)).await?;
@@ -718,6 +780,9 @@ struct Feedback {
 async fn conv_feedback(State(s): State<AppState>, Path(id): Path<i64>, Js(b): Js<Feedback>) -> R<Value> {
     let db = s.db.clone();
     let ok = blocking(move || crate::conversations::feedback(&db.conn()?, id, b.value)).await?;
+    if !ok {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "message not found"));
+    }
     Ok(Json(json!({"ok": ok})))
 }
 

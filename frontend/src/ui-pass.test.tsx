@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SearchPanel } from "./components/SearchPanel";
 import { readableOn } from "./components/MessageList";
+import type { Turn } from "./components/AskPanel";
 
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
@@ -65,4 +66,28 @@ describe("search operator chips", () => {
 it("light avatar backgrounds get dark initials", () => {
   expect(readableOn("#FEE75C")).toBe("#1e1f22");
   expect(readableOn("#5865F2")).toBe("#fff");
+});
+
+import { ThinkingBlock } from "./components/AskPanel";
+import { SummaryView } from "./components/SummariesPanel";
+import { MdCtxProvider } from "./mdctx";
+
+describe("thinking block", () => {
+  const t = (x: Partial<Turn>): Turn => ({ key: "k", role: "assistant", content: "", steps: [], thinking: "", sources: [], warnings: [], ...x });
+  it("is hidden when empty (Smart stopped before the first step)", () => {
+    const { container } = render(<ThinkingBlock t={t({ mode: "smart", stopped: true, elapsed: 4300 })} />);
+    expect(container.querySelector("[data-testid=thinking]")).toBeNull();
+  });
+  it("shows a saved plan", () => {
+    render(<ThinkingBlock t={t({ mode: "smart", plan: "look at #food" })} />);
+    fireEvent.click(screen.getByRole("button"));
+    expect(screen.getByText("Plan: look at #food")).toBeTruthy();
+  });
+});
+
+it("notable quotes render mentions as @names", async () => {
+  vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify([{ id: "10000000000000004", name: "basil", messages: 3 }]), { status: 200 })));
+  render(<MdCtxProvider guilds={[]}><SummaryView title="t" data={{ overview: "", topics: [], events: [], people: [], quotes: [{ msg: 3, author: "alice", text: "thanks <@10000000000000004>" }], tone: "" }} /></MdCtxProvider>);
+  await waitFor(() => expect(screen.getByText("@basil")).toBeTruthy());
+  expect(screen.queryByText(/<@10000000000000004>/)).toBeNull();
 });

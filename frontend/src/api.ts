@@ -98,7 +98,7 @@ export const api = {
 export type QueueRow = { channel_id: string; channel_name: string; guild_name: string; position?: number | null; held: boolean; total: number; done: number; pending: number; running: number; errors: number; eta_secs?: number | null };
 export type Conversation = { id: number; title: string; mode?: string | null; created_at: number; updated_at: number; messages: number };
 export type Step = { n: number; action: string; label: string; args: any; thought?: string; result?: string; done: boolean };
-export type ConvMessage = { id: number; role: "user" | "assistant"; content: string; mode?: string | null; provider?: string | null; sources: Source[]; steps: Step[]; thinking?: string | null; feedback?: number | null; stopped: boolean; elapsed_ms?: number | null; created_at: number; warnings?: string[] };
+export type ConvMessage = { id: number; role: "user" | "assistant"; content: string; mode?: string | null; provider?: string | null; sources: Source[]; steps: Step[]; thinking?: string | null; feedback?: number | null; stopped: boolean; elapsed_ms?: number | null; created_at: number; warnings?: string[]; plan?: string | null };
 export type SumData = {
   overview: string; topics: { title: string; detail: string }[]; events: { what: string; msg?: number | null }[];
   people: { name: string; said: string }[]; quotes: { msg: number; author: string; text: string }[]; tone: string;
