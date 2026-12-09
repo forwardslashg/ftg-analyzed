@@ -329,6 +329,8 @@ ollama pull qwen3.5:9b         # for Smart mode (about 6.5 GB download, estimate
 
 So the 4b with two parallel slots (summarizer `concurrency = 2`) fits comfortably, but the 9b and the 4b do not fit in 8 GB together. That is why, by default, Smart mode first unloads the 4b (`keep_alive: 0`) and the summarizer yields until the Smart answer is done (`unload_chat_model_for_smart`, `pause_summarizer_for_smart`). The next Fast question or summary loads the 4b again (a few seconds). Only qwen3.5's attention layers keep a KV cache, which is why the per-token figure is small; these numbers are estimates, not measurements on your card. If `ollama ps` shows a CPU/GPU split during Smart answers, set `smart_num_ctx = 4096`, or `smart_model = "qwen3.5:4b"`.
 
+**Benchmark.** On the same synthetic data and a mock latency model, the new defaults finish a full run in 274 s against 525 s for the old defaults (1.9x), and a repeat run costs 0.3 s thanks to the cache; at equal concurrency the new code makes more calls (81 vs 64) and is not faster. Method and caveats: `docs/summarizer-benchmark.md`.
+
 ### Fast vs Smart
 
 | | Fast | Smart |
