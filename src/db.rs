@@ -5,8 +5,6 @@ use anyhow::Result;
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 
-pub const SCHEMA_VERSION: i64 = 3;
-
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS guilds(id TEXT PRIMARY KEY, name TEXT NOT NULL, icon_url TEXT);
@@ -212,6 +210,16 @@ fn migrate(c: &Connection) -> Result<()> {
              CREATE INDEX IF NOT EXISTS idx_conv_messages ON conv_messages(conversation_id, id);",
         )?;
         v = 6;
+        set_schema_version(c, v)?;
+    }
+    // v7: which chats an Ask answer could draw on (its scope), so a later cloud
+    // run in the same conversation can leave out earlier turns that may quote
+    // chats that are not opted in. NULL = unknown (older rows): left out.
+    if v < 7 {
+        if !has_column(c, "conv_messages", "scope_json")? {
+            c.execute_batch("ALTER TABLE conv_messages ADD COLUMN scope_json TEXT;")?;
+        }
+        v = 7;
         set_schema_version(c, v)?;
     }
     Ok(())

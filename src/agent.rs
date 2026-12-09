@@ -87,6 +87,9 @@ pub struct Outcome {
     pub steps: Vec<Step>,
     pub provider: String,
     pub stopped: bool,
+    /// Chats this run could draw on (JSON list, or `"all"`), stored with the
+    /// answer so later cloud runs know whether it may be reused as history.
+    pub scope: Value,
 }
 
 fn emit(tx: &Sink, e: Event) {
@@ -382,12 +385,61 @@ impl Ctx<'_> {
     }
 }
 
-fn history_block(history: &[(String, String)]) -> String {
+/// The chats a cloud run may send: the chat filter, or the opted-in list the
+/// privacy gate put in `channels_in`.
+fn cloud_allowed(f: &Filters) -> Vec<String> {
+    match (&f.channel, &f.channels_in) {
+        (Some(ch), _) => vec![ch.clone()],
+        (None, Some(list)) => list.clone(),
+        (None, None) => vec![],
+    }
+}
+
+/// Earlier turns a cloud run may see: turns that ran on the cloud themselves,
+/// or local turns whose whole scope is inside this run's allowed chats.
+/// Turns with an unknown scope (saved before schema v7) or an "all chats"
+/// scope are left out unless every chat is allowed.
+pub fn filter_history_for_cloud(history: &[crate::conversations::HistoryTurn], f: &Filters) -> (Vec<crate::conversations::HistoryTurn>, usize) {
+    let allowed = cloud_allowed(f);
+    let mut kept = vec![];
+    let mut dropped = 0;
+    for t in history {
+        let ok = t.provider.starts_with("cloud:")
+            || (t.scope_known && t.scope.as_ref().map(|s| s.iter().all(|c| allowed.contains(c))).unwrap_or(false));
+        if ok {
+            kept.push(t.clone());
+        } else {
+            dropped += 1;
+        }
+    }
+    (kept, dropped)
+}
+
+/// Longest string a model's step may carry in `thought` or any argument.
+/// Bounds what is echoed back into the prompt and into tool messages.
+pub const MAX_ARG_CHARS: usize = 500;
+
+/// Truncate every string inside `v` to `max` characters (char-safe).
+pub fn cap_strings(v: &mut Value, max: usize) {
+    match v {
+        Value::String(s) => {
+            if s.chars().count() > max {
+                *s = s.chars().take(max).collect::<String>() + "…";
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(|x| cap_strings(x, max)),
+        Value::Object(o) => o.values_mut().for_each(|x| cap_strings(x, max)),
+        _ => {}
+    }
+}
+
+fn history_block(history: &[crate::conversations::HistoryTurn]) -> String {
     if history.is_empty() {
         return String::new();
     }
     let mut o = String::from("Earlier in this conversation:\n");
-    for (q, a) in history.iter().rev().take(3).rev() {
+    for t in history.iter().rev().take(3).rev() {
+        let (q, a) = (&t.question, &t.answer);
         o.push_str(&format!("User: {}\nAssistant: {}\n", q.chars().take(400).collect::<String>(), a.chars().take(600).collect::<String>()));
     }
     o.push('\n');
@@ -412,7 +464,7 @@ fn scope_text(db: &Db, f: &Filters, tz: crate::tz::TzSpec) -> String {
 }
 
 /// Streams the final answer over `blocks`; returns (answer, thinking).
-async fn stream_answer(prov: &Provider, opts: &ChatOpts, cancel: &Cancel, tx: &Sink, question: &str, history: &[(String, String)], blocks: &[String]) -> Result<(String, String), LlmError> {
+async fn stream_answer(prov: &Provider, opts: &ChatOpts, cancel: &Cancel, tx: &Sink, question: &str, history: &[crate::conversations::HistoryTurn], blocks: &[String]) -> Result<(String, String), LlmError> {
     let user = format!("{}Sources:\n\n{}\n\nQuestion: {question}", history_block(history), blocks.join("\n\n"));
     let msgs = [ChatMsg::system(ANSWER_SYSTEM), ChatMsg::user(user)];
     let tx2 = tx.clone();
@@ -485,7 +537,7 @@ impl Run<'_> {
         gate(self.cfg, &c, req.provider.as_deref(), req.confirm_cloud, filters)
     }
 
-    pub async fn fast(&self, req: &StreamRequest, history: &[(String, String)], filters: Filters, prov: &Provider) -> Result<Outcome, AskError> {
+    pub async fn fast(&self, req: &StreamRequest, history: &[crate::conversations::HistoryTurn], filters: Filters, prov: &Provider) -> Result<Outcome, AskError> {
         let mut out = Outcome { provider: prov.label(), ..Default::default() };
         let k = self.cfg.ask.fast_k.clamp(1, 30);
         let step = Step { n: 1, action: "search".into(), label: label_for(self.db, "search", &json!({"query": req.question}), &filters), args: json!({"query": req.question}), thought: String::new(), result: String::new(), done: false };
@@ -514,10 +566,12 @@ impl Run<'_> {
         Ok(out)
     }
 
-    pub async fn smart(&self, req: &StreamRequest, history: &[(String, String)], filters: Filters, prov: &Provider, partial: &mut Outcome) -> Result<(), AskError> {
+    pub async fn smart(&self, req: &StreamRequest, history: &[crate::conversations::HistoryTurn], filters: Filters, prov: &Provider, partial: &mut Outcome) -> Result<(), AskError> {
         let cfg = self.cfg;
         let tz = crate::tz::effective_db(cfg, self.db);
-        let max_steps = req.max_steps.unwrap_or(cfg.ask.smart_max_steps).clamp(1, 20);
+        // The client may lower the budget, never raise it above the configured one.
+        let cfg_steps = cfg.ask.smart_max_steps.clamp(1, 20);
+        let max_steps = req.max_steps.unwrap_or(cfg_steps).clamp(1, cfg_steps);
         let local = prov.is_local();
         let opts = ChatOpts {
             model: local.then(|| cfg.ask.smart_model.clone()),
@@ -562,7 +616,8 @@ impl Run<'_> {
                 }
                 partial.thinking.push_str(t.trim());
             }
-            let v = crate::summarizer::parse_lenient(&content).unwrap_or_else(|| json!({"thought": "", "action": "answer", "args": {}}));
+            let mut v = crate::summarizer::parse_lenient(&content).unwrap_or_else(|| json!({"thought": "", "action": "answer", "args": {}}));
+            cap_strings(&mut v, MAX_ARG_CHARS);
             let thought = v.get("thought").and_then(|t| t.as_str()).unwrap_or("").trim().to_string();
             let action = v.get("action").and_then(|t| t.as_str()).unwrap_or("answer").trim().to_lowercase();
             let args = v.get("args").cloned().filter(|a| a.is_object()).unwrap_or(json!({}));
@@ -619,7 +674,7 @@ impl Run<'_> {
 
     /// Runs one question to the end (or until cancelled) and returns what
     /// was produced; the caller saves it and sends `Done`.
-    pub async fn go(&self, req: &StreamRequest, history: &[(String, String)], conv: Option<i64>, run_id: &str) -> Result<Outcome, (AskError, Outcome)> {
+    pub async fn go(&self, req: &StreamRequest, history: &[crate::conversations::HistoryTurn], conv: Option<i64>, run_id: &str) -> Result<Outcome, (AskError, Outcome)> {
         let mut filters = req.filters.clone();
         let prov = self.provider(req, &mut filters).map_err(|e| (e.into(), Outcome::default()))?;
         let smart = req.mode.as_deref() == Some("smart");
@@ -631,8 +686,25 @@ impl Run<'_> {
         // The label names the model that actually answers (the smart model in Smart mode).
         let label = if smart && prov.is_local() { format!("local:{}", self.cfg.ask.smart_model) } else { prov.label() };
         emit(&self.tx, Event::Meta { mode: if smart { "smart" } else { "fast" }.into(), provider: label.clone(), left_machine: !prov.is_local(), model, conversation_id: conv, run_id: run_id.to_string() });
+        let scope = crate::conversations::scope_of(&self.db.conn().map_err(|e| (AskError::from(LlmError::Request(e.to_string())), Outcome::default()))?, &filters)
+            .unwrap_or(Value::Null);
+        // Cloud runs: earlier turns only if they already went to the cloud or
+        // could only draw on chats this run may send.
+        let (kept, dropped) = if prov.is_local() { (history.to_vec(), 0) } else { filter_history_for_cloud(history, &filters) };
+        if dropped > 0 {
+            let turns = if dropped == 1 { "1 earlier turn was".to_string() } else { format!("{dropped} earlier turns were") };
+            emit(&self.tx, Event::Warning { text: format!("{turns} left out of this cloud answer: they may quote chats that are not opted in to cloud.") });
+        }
+        let history = kept.as_slice();
         if !smart {
-            return self.fast(req, history, filters, &prov).await.map_err(|e| (e, Outcome { provider: prov.label(), ..Default::default() }));
+            return self
+                .fast(req, history, filters, &prov)
+                .await
+                .map(|mut o| {
+                    o.scope = scope.clone();
+                    o
+                })
+                .map_err(|e| (e, Outcome { provider: prov.label(), scope, ..Default::default() }));
         }
         let local = prov.is_local();
         if local {
@@ -647,7 +719,7 @@ impl Run<'_> {
                 }
             }
         }
-        let mut partial = Outcome { provider: label, ..Default::default() };
+        let mut partial = Outcome { provider: label, scope, ..Default::default() };
         let r = self.smart(req, history, filters, &prov, &mut partial).await;
         if local {
             self.guard.smart_end();

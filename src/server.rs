@@ -530,7 +530,7 @@ async fn ask_stream(State(s): State<AppState>, Js(req): Js<crate::agent::StreamR
         };
         let mut h = conv::history(&c, id)?;
         // history() pairs answered questions only; the new question is not in it.
-        h.retain(|(q, _)| !q.is_empty());
+        h.retain(|t| !t.question.is_empty());
         Ok((id, question, h))
     })
     .await?;
@@ -573,6 +573,7 @@ async fn ask_stream(State(s): State<AppState>, Js(req): Js<crate::agent::StreamR
                     &out.thinking,
                     out.stopped,
                     elapsed,
+                    &out.scope,
                 )
                 .ok();
             }

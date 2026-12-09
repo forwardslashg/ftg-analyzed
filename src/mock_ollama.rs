@@ -40,6 +40,8 @@ pub struct Counters {
     pub unloads: AtomicU64,
     /// Every model name seen in /api/chat, in order.
     pub models: std::sync::Mutex<Vec<String>>,
+    /// Every /api/chat request body, in order (tests check what reached the model).
+    pub chat_bodies: std::sync::Mutex<Vec<String>>,
 }
 
 /// Ways to make the mock misbehave, to exercise the embedder's recovery.
@@ -266,6 +268,7 @@ fn agent_step(msgs: &[Value], never_answer: bool) -> Value {
 }
 
 async fn mock_chat(b: Value, c: Arc<Counters>, opts: MockOptions, sem: Option<Arc<tokio::sync::Semaphore>>) -> axum::response::Response {
+    c.chat_bodies.lock().unwrap().push(b.to_string());
     use axum::response::IntoResponse;
     c.chat.fetch_add(1, Ordering::SeqCst);
     if let Some(m) = b.get("model").and_then(|m| m.as_str()) {

@@ -251,6 +251,7 @@ The UI was redesigned in round 9 with **unslop by Damir Sokolovsky (@heydamir), 
   3. the chat is opted in (Settings → per-chat toggle, stored in SQLite)
   4. the request carries `confirm_cloud: true`. The UI shows a red "leaves your machine" confirmation every time, and replies carry a Local/Cloud badge.
 
+  Earlier turns of the same conversation are only included in a cloud prompt if they were cloud answers themselves, or if the chats that turn could draw on (recorded with each answer since schema v7; older answers count as unknown) are all opted in and in the current scope. Otherwise they are left out and the answer shows a short notice.
   Retrieval for a cloud request is restricted to opted-in chats, so a non-opted chat can never be mixed in. Smart mode's tools are restricted the same way. Summaries use cloud only with `[summarizer] use_cloud = true`, and only for opted-in chats. Tests assert zero outbound calls with the default config.
 - **Keys**
   - Keys come from env vars (`FEATHERLESS_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `XAI_API_KEY`, `OPENROUTER_API_KEY`, `QDRANT_API_KEY`) or from git-ignored `config.local.toml`, which must be `chmod 600`. Keys in `config.toml` are rejected.

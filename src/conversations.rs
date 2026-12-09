@@ -92,23 +92,63 @@ pub fn messages(c: &Connection, id: i64) -> Result<Vec<ConvMessage>> {
     Ok(v)
 }
 
+/// One earlier question and its answer, with what the answer could draw on.
+#[derive(Debug, Clone, Default)]
+pub struct HistoryTurn {
+    pub question: String,
+    pub answer: String,
+    /// Provider label of the answer: `local:…` or `cloud:…`.
+    pub provider: String,
+    /// Chats the answer could draw on: `Some(list)`, or `None` for every chat
+    /// (a local run without a chat or server filter). Missing for rows saved
+    /// before schema v7, which is also `None` here plus `scope_known = false`.
+    pub scope: Option<Vec<String>>,
+    pub scope_known: bool,
+}
+
 /// (question, answer) pairs so far, for follow-up questions.
-pub fn history(c: &Connection, id: i64) -> Result<Vec<(String, String)>> {
-    let msgs = messages(c, id)?;
-    let mut out = vec![];
+pub fn history(c: &Connection, id: i64) -> Result<Vec<HistoryTurn>> {
+    let mut st = c.prepare("SELECT role, content, provider, scope_json FROM conv_messages WHERE conversation_id=?1 ORDER BY id")?;
+    let rows: Vec<(String, String, Option<String>, Option<String>)> = st
+        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut out: Vec<HistoryTurn> = vec![];
     let mut q: Option<String> = None;
-    for m in msgs {
-        match m.role.as_str() {
-            "user" => q = Some(m.content),
+    for (role, content, provider, scope) in rows {
+        match role.as_str() {
+            "user" => q = Some(content),
             "assistant" => {
                 if let Some(q) = q.take() {
-                    out.push((q, m.content));
+                    let parsed: Option<Value> = scope.as_deref().and_then(|s| serde_json::from_str(s).ok());
+                    let (scope, scope_known) = match parsed {
+                        Some(Value::Array(a)) => (Some(a.iter().filter_map(|x| x.as_str().map(String::from)).collect()), true),
+                        Some(_) => (None, true), // "all"
+                        None => (None, false),
+                    };
+                    out.push(HistoryTurn { question: q, answer: content, provider: provider.unwrap_or_default(), scope, scope_known });
                 }
             }
             _ => {}
         }
     }
     Ok(out)
+}
+
+/// The chats a run could draw on, as stored in `scope_json`: a JSON list, or
+/// `"all"`. A chat filter wins; otherwise the cloud allow-list, otherwise
+/// every chat of the filtered server, otherwise every chat.
+pub fn scope_of(c: &Connection, f: &crate::db::Filters) -> Result<Value> {
+    if let Some(ch) = &f.channel {
+        return Ok(serde_json::json!([ch]));
+    }
+    if let Some(list) = &f.channels_in {
+        return Ok(serde_json::json!(list));
+    }
+    if let Some(g) = &f.guild {
+        let ids: Vec<String> = c.prepare("SELECT id FROM channels WHERE guild_id=?1")?.query_map([g], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        return Ok(serde_json::json!(ids));
+    }
+    Ok(serde_json::json!("all"))
 }
 
 pub fn add_user(c: &Connection, conv: i64, content: &str, mode: &str) -> Result<i64> {
@@ -122,11 +162,11 @@ pub fn add_user(c: &Connection, conv: i64, content: &str, mode: &str) -> Result<
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn add_assistant(c: &Connection, conv: i64, content: &str, mode: &str, provider: &str, sources: &Value, steps: &Value, thinking: &str, stopped: bool, elapsed_ms: u64) -> Result<i64> {
+pub fn add_assistant(c: &Connection, conv: i64, content: &str, mode: &str, provider: &str, sources: &Value, steps: &Value, thinking: &str, stopped: bool, elapsed_ms: u64, scope: &Value) -> Result<i64> {
     c.execute(
-        "INSERT INTO conv_messages(conversation_id, role, content, mode, provider, sources_json, steps_json, thinking, stopped, elapsed_ms, created_at)
-         VALUES(?1,'assistant',?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-        params![conv, content, mode, provider, sources.to_string(), steps.to_string(), thinking, stopped as i64, elapsed_ms as i64, now_ms()],
+        "INSERT INTO conv_messages(conversation_id, role, content, mode, provider, sources_json, steps_json, thinking, stopped, elapsed_ms, created_at, scope_json)
+         VALUES(?1,'assistant',?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+        params![conv, content, mode, provider, sources.to_string(), steps.to_string(), thinking, stopped as i64, elapsed_ms as i64, now_ms(), scope.to_string()],
     )?;
     let id = c.last_insert_rowid();
     c.execute("UPDATE conversations SET updated_at=?2 WHERE id=?1", params![conv, now_ms()])?;
