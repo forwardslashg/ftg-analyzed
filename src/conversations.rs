@@ -3,7 +3,7 @@
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::db::now_ms;
 
@@ -106,6 +106,46 @@ pub struct HistoryTurn {
     pub scope_known: bool,
 }
 
+/// Stored scope of one answer: `Some(list)` of chat ids, or `None` for every
+/// chat, and whether it is known at all. Only a JSON array of strings, or the
+/// string `"all"`, is known. Anything else (NULL, malformed JSON, another
+/// string, an object, a number, an array with a non-string item) is unknown,
+/// so a cloud run leaves the turn out.
+pub fn parse_scope(raw: Option<&str>) -> (Option<Vec<String>>, bool) {
+    let Some(v) = raw.and_then(|s| serde_json::from_str::<Value>(s).ok()) else { return (None, false) };
+    match v {
+        Value::String(s) if s == "all" => (None, true),
+        Value::Array(a) => {
+            let mut ids = Vec::with_capacity(a.len());
+            for x in &a {
+                match x.as_str() {
+                    Some(id) => ids.push(id.to_string()),
+                    None => return (None, false),
+                }
+            }
+            (Some(ids), true)
+        }
+        _ => (None, false),
+    }
+}
+
+/// The scope to store for a new answer: the union of the run's own scope and
+/// the scopes of the earlier turns that went into its prompt. If any of them
+/// is every chat or unknown, the result is `"all"`.
+pub fn union_scope(own: &Value, included: &[HistoryTurn]) -> Value {
+    let (own_scope, own_known) = parse_scope(Some(&own.to_string()));
+    let (Some(mut ids), true) = (own_scope, own_known) else { return json!("all") };
+    for t in included {
+        match (&t.scope, t.scope_known) {
+            (Some(s), true) => ids.extend(s.iter().cloned()),
+            _ => return json!("all"),
+        }
+    }
+    ids.sort();
+    ids.dedup();
+    json!(ids)
+}
+
 /// (question, answer) pairs so far, for follow-up questions.
 pub fn history(c: &Connection, id: i64) -> Result<Vec<HistoryTurn>> {
     let mut st = c.prepare("SELECT role, content, provider, scope_json FROM conv_messages WHERE conversation_id=?1 ORDER BY id")?;
@@ -119,12 +159,7 @@ pub fn history(c: &Connection, id: i64) -> Result<Vec<HistoryTurn>> {
             "user" => q = Some(content),
             "assistant" => {
                 if let Some(q) = q.take() {
-                    let parsed: Option<Value> = scope.as_deref().and_then(|s| serde_json::from_str(s).ok());
-                    let (scope, scope_known) = match parsed {
-                        Some(Value::Array(a)) => (Some(a.iter().filter_map(|x| x.as_str().map(String::from)).collect()), true),
-                        Some(_) => (None, true), // "all"
-                        None => (None, false),
-                    };
+                    let (scope, scope_known) = parse_scope(scope.as_deref());
                     out.push(HistoryTurn { question: q, answer: content, provider: provider.unwrap_or_default(), scope, scope_known });
                 }
             }

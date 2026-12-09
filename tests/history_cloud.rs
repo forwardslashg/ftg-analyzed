@@ -217,9 +217,12 @@ fn migration_v7_adds_scope_column_to_existing_v6() {
 fn step_argument_strings_are_capped() {
     let mut v = json!({"thought": "x".repeat(5000), "args": {"query": "q".repeat(200_000), "list": ["y".repeat(900)]}});
     discord_analyzer::agent::cap_strings(&mut v, discord_analyzer::agent::MAX_ARG_CHARS);
-    assert!(v["args"]["query"].as_str().unwrap().chars().count() <= 501);
-    assert!(v["thought"].as_str().unwrap().chars().count() <= 501);
-    assert!(v["args"]["list"][0].as_str().unwrap().chars().count() <= 501);
+    assert_eq!(v["args"]["query"].as_str().unwrap().chars().count(), 500, "at most 500 including the ellipsis");
+    assert_eq!(v["thought"].as_str().unwrap().chars().count(), 500);
+    assert_eq!(v["args"]["list"][0].as_str().unwrap().chars().count(), 500);
+    let mut e = json!("😀".repeat(20));
+    discord_analyzer::agent::cap_strings(&mut e, 5);
+    assert_eq!(e.as_str().unwrap(), "😀😀😀😀…");
 }
 
 #[tokio::test]
@@ -244,4 +247,161 @@ async fn client_cannot_raise_the_step_budget() {
     let bodies = r.local.chat_bodies.lock().unwrap().clone();
     assert!(bodies.iter().any(|b| b.contains("at most 8 tool steps")), "{bodies:?}");
     assert!(!bodies.iter().any(|b| b.contains("at most 20 tool steps")));
+}
+
+fn opt(r: &Rig, ch: &str, on: bool) {
+    discord_analyzer::privacy::set_opt_in(&r.db.conn().unwrap(), ch, on).unwrap();
+}
+
+fn last_scope(r: &Rig) -> String {
+    r.db.conn().unwrap().query_row("SELECT scope_json FROM conv_messages WHERE role='assistant' ORDER BY id DESC LIMIT 1", [], |x| x.get(0)).unwrap()
+}
+
+fn scopes(r: &Rig) -> Vec<String> {
+    let c = r.db.conn().unwrap();
+    c.prepare("SELECT scope_json FROM conv_messages WHERE role='assistant' ORDER BY id").unwrap().query_map([], |x| x.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
+}
+
+const CLOUD_CANARY: &str = "CANARYCLOUDTURN";
+
+/// A cloud answer made while 500 and 900 are both opted in, then 900 is opted out.
+async fn cloud_turn_then_opt_out(mode: &str) -> (Rig, i64) {
+    let r = rig().await;
+    opt(&r, "900", true);
+    let (conv, _) = ask(&r, json!({"question": "ramen", "mode": mode, "provider": "cloud", "confirm_cloud": true})).await;
+    let conv = conv.unwrap();
+    assert_eq!(last_scope(&r), "[\"500\",\"900\"]");
+    plant_canary(&r, conv, Some("[\"500\",\"900\"]"));
+    r.db.conn().unwrap().execute("UPDATE conv_messages SET content = content || ?1 WHERE role='assistant'", [CLOUD_CANARY]).unwrap();
+    opt(&r, "900", false);
+    r.cloud.lock().unwrap().clear();
+    (r, conv)
+}
+
+#[tokio::test]
+async fn opted_out_cloud_turn_is_dropped_from_later_cloud_runs_fast_smart() {
+    for mode in ["fast", "smart"] {
+        let (r, conv) = cloud_turn_then_opt_out(mode).await;
+        let (_, ev) = ask(&r, json!({"question": "ramen again?", "mode": mode, "provider": "cloud", "confirm_cloud": true, "conversation_id": conv})).await;
+        let bodies = cloud_bodies(&r);
+        assert!(!bodies.is_empty());
+        assert!(bodies.iter().all(|b| !b.contains(CLOUD_CANARY) && !b.contains(CANARY)), "{mode}: opted-out cloud turn re-sent");
+        assert!(warnings(&ev).iter().any(|w| w == "1 earlier turn was left out of this cloud answer: it may quote chats that are not opted in to cloud."), "{mode}: {:?}", warnings(&ev));
+        // The follow-up itself only reached chat 500.
+        assert_eq!(last_scope(&r), "[\"500\"]");
+    }
+}
+
+#[tokio::test]
+async fn opted_out_cloud_turn_is_dropped_on_cloud_regenerate() {
+    let (r, conv) = cloud_turn_then_opt_out("fast").await;
+    // A cloud follow-up made after the opt-out (the earlier turn is dropped), then regenerated.
+    ask(&r, json!({"question": "ramen again?", "mode": "fast", "provider": "cloud", "confirm_cloud": true, "conversation_id": conv})).await;
+    r.cloud.lock().unwrap().clear();
+    let (_, ev) = ask(&r, json!({"question": "", "mode": "fast", "provider": "cloud", "confirm_cloud": true, "conversation_id": conv, "regenerate": true})).await;
+    let bodies = cloud_bodies(&r);
+    assert!(!bodies.is_empty());
+    assert!(bodies.iter().all(|b| !b.contains(CLOUD_CANARY) && !b.contains(CANARY)));
+    assert!(warnings(&ev).iter().any(|w| w.contains("left out")));
+}
+
+#[tokio::test]
+async fn scope_union_propagates_through_a_chain_of_narrow_turns() {
+    for first_mode in ["fast", "smart"] {
+        let r = rig().await;
+        // T1: broad, local, quotes chat 900.
+        let (conv, _) = ask(&r, json!({"question": "ramen", "mode": first_mode})).await;
+        let conv = conv.unwrap();
+        plant_canary(&r, conv, Some("\"all\""));
+        // T2: narrow (chat 500), local, so it includes T1.
+        ask(&r, json!({"question": "ramen please?", "mode": "fast", "conversation_id": conv, "filters": {"channel": "500"}})).await;
+        assert_eq!(last_scope(&r), "\"all\"", "T2 included T1, so its stored scope is the union");
+        // T3: cloud, chat 500. T2 is narrow by its own run but carries T1's text.
+        r.cloud.lock().unwrap().clear();
+        let (_, ev) = ask(&r, json!({"question": "ramen again?", "mode": "fast", "provider": "cloud", "confirm_cloud": true, "conversation_id": conv, "filters": {"channel": "500"}})).await;
+        let bodies = cloud_bodies(&r);
+        assert!(!bodies.is_empty());
+        assert!(bodies.iter().all(|b| !b.contains(CANARY)), "chain leaked ({first_mode})");
+        assert!(warnings(&ev).iter().any(|w| w.contains("earlier turns were left out")), "{:?}", warnings(&ev));
+    }
+}
+
+#[tokio::test]
+async fn cloud_regenerate_after_a_chain_drops_the_carried_turn() {
+    let r = rig().await;
+    let (conv, _) = ask(&r, json!({"question": "ramen", "mode": "fast"})).await;
+    let conv = conv.unwrap();
+    plant_canary(&r, conv, Some("\"all\""));
+    ask(&r, json!({"question": "ramen please?", "mode": "fast", "conversation_id": conv, "filters": {"channel": "500"}})).await;
+    ask(&r, json!({"question": "ramen again?", "mode": "fast", "provider": "cloud", "confirm_cloud": true, "conversation_id": conv, "filters": {"channel": "500"}})).await;
+    r.cloud.lock().unwrap().clear();
+    let (_, ev) = ask(&r, json!({"question": "", "mode": "fast", "provider": "cloud", "confirm_cloud": true, "conversation_id": conv, "regenerate": true, "filters": {"channel": "500"}})).await;
+    let bodies = cloud_bodies(&r);
+    assert!(!bodies.is_empty());
+    assert!(bodies.iter().all(|b| !b.contains(CANARY)));
+    assert!(warnings(&ev).iter().any(|w| w.contains("left out")));
+}
+
+#[test]
+fn malformed_scope_json_is_unknown() {
+    use discord_analyzer::conversations::parse_scope;
+    assert_eq!(parse_scope(Some("[\"100\"]")), (Some(vec!["100".into()]), true));
+    assert_eq!(parse_scope(Some("\"all\"")), (None, true));
+    for bad in ["[900]", "[\"100\",900]", "[[\"900\"]]", "[null]", "{", "", "null", "{}", "5", "\"[\\\"900\\\"]\"", "\"ALL\""] {
+        assert_eq!(parse_scope(Some(bad)), (None, false), "{bad}");
+    }
+    assert_eq!(parse_scope(None), (None, false));
+}
+
+#[tokio::test]
+async fn malformed_scope_rows_are_left_out_of_cloud_runs() {
+    for bad in ["[900]", "[\"100\",900]", "[[\"900\"]]"] {
+        let r = rig().await;
+        let (conv, _) = ask(&r, json!({"question": "ramen", "mode": "fast"})).await;
+        let conv = conv.unwrap();
+        plant_canary(&r, conv, Some(bad));
+        ask(&r, json!({"question": "ramen again?", "mode": "fast", "provider": "cloud", "confirm_cloud": true, "conversation_id": conv, "filters": {"channel": "500"}})).await;
+        assert!(cloud_bodies(&r).iter().all(|b| !b.contains(CANARY)), "{bad}");
+    }
+}
+
+/// Broad cloud turn made while 900 was opted in (scope ["500","900"]), then a
+/// narrow turn on chat 500 that includes it, then 900 is opted out: the narrow
+/// turn must now be dropped from later cloud runs.
+async fn broad_cloud_then_narrow(broad_mode: &str, narrow_mode: &str) -> (Rig, i64) {
+    let r = rig().await;
+    opt(&r, "900", true);
+    let (conv, _) = ask(&r, json!({"question": "ramen", "mode": broad_mode, "provider": "cloud", "confirm_cloud": true})).await;
+    let conv = conv.unwrap();
+    plant_canary(&r, conv, Some("[\"500\",\"900\"]"));
+    // Narrow T2 on chat 500 (local): includes T1 since T1's scope is within the opted chats.
+    ask(&r, json!({"question": "ramen please?", "mode": narrow_mode, "conversation_id": conv, "filters": {"channel": "500"}})).await;
+    assert_eq!(last_scope(&r), "[\"500\",\"900\"]", "T2 carries T1's scope");
+    opt(&r, "900", false);
+    r.cloud.lock().unwrap().clear();
+    (r, conv)
+}
+
+#[tokio::test]
+async fn opt_out_after_a_chain_drops_the_narrow_turn_fast_and_smart() {
+    for (broad, narrow) in [("fast", "fast"), ("smart", "fast"), ("fast", "smart")] {
+        let (r, conv) = broad_cloud_then_narrow(broad, narrow).await;
+        let (_, ev) = ask(&r, json!({"question": "ramen again?", "mode": "smart", "provider": "cloud", "confirm_cloud": true, "conversation_id": conv, "filters": {"channel": "500"}})).await;
+        let bodies = cloud_bodies(&r);
+        assert!(!bodies.is_empty());
+        assert!(bodies.iter().all(|b| !b.contains(CANARY)), "chain after opt-out leaked ({broad}, {narrow})");
+        assert!(warnings(&ev).iter().any(|w| w.contains("left out")), "{:?}", warnings(&ev));
+    }
+}
+
+#[tokio::test]
+async fn opt_out_after_a_chain_drops_the_narrow_turn_on_regenerate() {
+    let (r, conv) = broad_cloud_then_narrow("fast", "fast").await;
+    ask(&r, json!({"question": "ramen again?", "mode": "fast", "provider": "cloud", "confirm_cloud": true, "conversation_id": conv, "filters": {"channel": "500"}})).await;
+    r.cloud.lock().unwrap().clear();
+    let (_, ev) = ask(&r, json!({"question": "", "mode": "fast", "provider": "cloud", "confirm_cloud": true, "conversation_id": conv, "regenerate": true, "filters": {"channel": "500"}})).await;
+    let bodies = cloud_bodies(&r);
+    assert!(!bodies.is_empty());
+    assert!(bodies.iter().all(|b| !b.contains(CANARY)));
+    assert!(warnings(&ev).iter().any(|w| w.contains("left out")));
 }

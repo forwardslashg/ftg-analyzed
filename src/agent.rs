@@ -404,8 +404,8 @@ pub fn filter_history_for_cloud(history: &[crate::conversations::HistoryTurn], f
     let mut kept = vec![];
     let mut dropped = 0;
     for t in history {
-        let ok = t.provider.starts_with("cloud:")
-            || (t.scope_known && t.scope.as_ref().map(|s| s.iter().all(|c| allowed.contains(c))).unwrap_or(false));
+        // Cloud and local turns alike: only a known scope inside the allowed chats.
+        let ok = t.scope_known && t.scope.as_ref().map(|s| s.iter().all(|c| allowed.contains(c))).unwrap_or(false);
         if ok {
             kept.push(t.clone());
         } else {
@@ -414,6 +414,9 @@ pub fn filter_history_for_cloud(history: &[crate::conversations::HistoryTurn], f
     }
     (kept, dropped)
 }
+
+/// How many earlier question/answer pairs go into a prompt.
+pub const HISTORY_TURNS: usize = 3;
 
 /// Longest string a model's step may carry in `thought` or any argument.
 /// Bounds what is echoed back into the prompt and into tool messages.
@@ -424,7 +427,8 @@ pub fn cap_strings(v: &mut Value, max: usize) {
     match v {
         Value::String(s) => {
             if s.chars().count() > max {
-                *s = s.chars().take(max).collect::<String>() + "…";
+                // At most `max` characters including the ellipsis.
+                *s = s.chars().take(max.saturating_sub(1)).collect::<String>() + "…";
             }
         }
         Value::Array(a) => a.iter_mut().for_each(|x| cap_strings(x, max)),
@@ -438,7 +442,7 @@ fn history_block(history: &[crate::conversations::HistoryTurn]) -> String {
         return String::new();
     }
     let mut o = String::from("Earlier in this conversation:\n");
-    for t in history.iter().rev().take(3).rev() {
+    for t in history.iter().rev().take(HISTORY_TURNS).rev() {
         let (q, a) = (&t.question, &t.answer);
         o.push_str(&format!("User: {}\nAssistant: {}\n", q.chars().take(400).collect::<String>(), a.chars().take(600).collect::<String>()));
     }
@@ -688,13 +692,21 @@ impl Run<'_> {
         emit(&self.tx, Event::Meta { mode: if smart { "smart" } else { "fast" }.into(), provider: label.clone(), left_machine: !prov.is_local(), model, conversation_id: conv, run_id: run_id.to_string() });
         let scope = crate::conversations::scope_of(&self.db.conn().map_err(|e| (AskError::from(LlmError::Request(e.to_string())), Outcome::default()))?, &filters)
             .unwrap_or(Value::Null);
-        // Cloud runs: earlier turns only if they already went to the cloud or
-        // could only draw on chats this run may send.
+        // Cloud runs: earlier turns (cloud or local) only if their stored scope
+        // is known and within the chats this run may send.
         let (kept, dropped) = if prov.is_local() { (history.to_vec(), 0) } else { filter_history_for_cloud(history, &filters) };
         if dropped > 0 {
-            let turns = if dropped == 1 { "1 earlier turn was".to_string() } else { format!("{dropped} earlier turns were") };
-            emit(&self.tx, Event::Warning { text: format!("{turns} left out of this cloud answer: they may quote chats that are not opted in to cloud.") });
+            let text = if dropped == 1 {
+                "1 earlier turn was left out of this cloud answer: it may quote chats that are not opted in to cloud.".to_string()
+            } else {
+                format!("{dropped} earlier turns were left out of this cloud answer: they may quote chats that are not opted in to cloud.")
+            };
+            emit(&self.tx, Event::Warning { text });
         }
+        // The saved scope covers what this run could reach and every earlier
+        // turn that went into its prompt (the last HISTORY_TURNS of the kept ones).
+        let included = &kept[kept.len().saturating_sub(HISTORY_TURNS)..];
+        let scope = crate::conversations::union_scope(&scope, included);
         let history = kept.as_slice();
         if !smart {
             return self
