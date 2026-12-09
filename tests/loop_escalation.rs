@@ -172,3 +172,21 @@ async fn retry_failed_requeues_error_jobs_with_the_escalation_kept_api_and_cli_p
     assert_eq!((st.as_str(), attempts), ("pending", 0));
     assert!(esc3 >= esc2, "escalation kept (and may grow): {esc3} vs {esc2}");
 }
+
+#[test]
+fn migration_v11_backfills_escalation_for_old_repeat_limit_errors() {
+    let (_d, cfg, db) = setup();
+    {
+        let c = db.conn().unwrap();
+        c.execute("INSERT INTO summary_jobs(channel_id,level,period,period_start,period_end,status,attempts,error) VALUES('700','day','d',0,1,'error',3,'ollama 500 Internal Server Error: prediction aborted, token repeat limit reached')", []).unwrap();
+        c.execute("INSERT INTO summary_jobs(channel_id,level,period,period_start,period_end,status,attempts,error) VALUES('701','day','d',0,1,'error',3,'ollama unreachable')", []).unwrap();
+        c.execute_batch("ALTER TABLE summary_jobs DROP COLUMN escalation; UPDATE meta SET value='10' WHERE key='schema_version';").unwrap();
+    }
+    let db = discord_analyzer::db::Db::open(&cfg.db_path()).unwrap();
+    let c = db.conn().unwrap();
+    let v: String = c.query_row("SELECT value FROM meta WHERE key='schema_version'", [], |r| r.get(0)).unwrap();
+    assert_eq!(v, "11");
+    let e = |ch: &str| c.query_row("SELECT escalation FROM summary_jobs WHERE channel_id=?1", [ch], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(e("700"), 2, "old repeat-limit error starts split+sampling");
+    assert_eq!(e("701"), 0, "other errors don't escalate");
+}
